@@ -4,6 +4,7 @@ export type EvaluationFeedbackRecord = {
   id: number;
   project_id: number;
   origin_run_id: number;
+  evaluation_round?: number | null;
   revision: string;
   status: 'pending' | 'active' | 'revoked';
   confirmed_at: string | null;
@@ -47,6 +48,7 @@ function parseFeedback(value: unknown, projectId: number, sourceRunId: number): 
     || content.kind !== 'test_case_evaluation_difference'
     || typeof content.category !== 'string' || typeof content.text !== 'string'
     || typeof content.difference_text !== 'string' || !isId(content.evaluation_run_id)
+    || (value.evaluation_round != null && !isId(value.evaluation_round))
     || content.source_run_id !== sourceRunId || !isRecord(content.input_hashes)
     || !Object.values(content.input_hashes).every((hash) => typeof hash === 'string')
     || !Array.isArray(value.evidence_refs) || !value.evidence_refs.every(isRecord)

@@ -18,7 +18,6 @@ from core.db.model_defs import (
     AgentWorkflowDefinition,
 )
 from core.settings.config import settings
-from modules.knowledge_base_components.repositories.knowledge_document_repository import KnowledgeDocumentRepository
 from modules.system_components.repositories.project_repository import ProjectRepository
 from .contracts import (
     AgentProgramDefinition,
@@ -32,12 +31,13 @@ from .contracts import (
 )
 from .run_repository import AgentRunRepository
 from .definition_repository import AgentDefinitionRepository
+from .generation_evidence import inspect_generation_source
 from .input_snapshots import restore_node_input
 from .lifecycle import ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES, transition_run
 from .results import persisted_test_generation_result
-from .serialization import summarize_run_evaluation
+from .serialization import node_error_message, summarize_run_evaluation
 from .sources import (
-    SOURCE_ARTIFACT_KEY, SourceSnapshot, assert_same_source, persisted_source_snapshot,
+    DOCUMENT_SOURCE_KINDS, KNOWLEDGE_DOCUMENT_KIND, SOURCE_ARTIFACT_KEY, SourceSnapshot, assert_same_source, persisted_source_snapshot,
     latest_successful_run_for_source,
 )
 from .seed import seed_builtin_definitions
@@ -223,6 +223,15 @@ def _checkpoint_execution(
     )
 
 
+def _closed_budget_retry_reason(node: AgentNodeRun, run: AgentRun) -> str | None:
+    state = node.sdk_state or {}
+    if (node.status != "failed" or state.get("retry_exhausted") is not True
+            or state.get("last_failure_kind") != "agent_budget_exhausted"):
+        return None
+    message = node_error_message(node, (run.run_context or {}).get("execution_contract"))
+    return f"run_retry_budget_exhausted:{message}"
+
+
 def _restorable_checkpoints(
     *,
     execution: WorkflowGraph,
@@ -334,7 +343,6 @@ class AgentPlatformService:
     ) -> None:
         self.db: Session = db
         self.projects: ProjectRepository = ProjectRepository(db)
-        self.documents = KnowledgeDocumentRepository(db)
         self.runs: AgentRunRepository = AgentRunRepository(db)
         self.definitions: AgentDefinitionRepository = AgentDefinitionRepository(db)
         self._start_worker = worker_starter
@@ -483,17 +491,15 @@ class AgentPlatformService:
             request.workflow_key,
             dict(request.input_payload or {}),
         )
+        is_generation = request.workflow_key == "test_generation"
         try:
-            source = self.runs.resolve_source_snapshot(project_id=request.project_id, input_payload=input_payload)
+            source = self.runs.resolve_source_snapshot(
+                project_id=request.project_id, input_payload=input_payload,
+                user_id=user_id if is_generation else None,
+                current_only=is_generation,
+            )
         except ValueError as exc:
             return None, f"invalid_run_input:{exc}"
-        execution_contract = build_execution_contract(
-            workflow=workflow,
-            execution=execution,
-            definitions=self.definitions,
-            runtime_registry_signature=runtime_registry_signature(),
-            model_client=get_client_for_user(user_id, self.db),
-        )
         active_run = self.runs.get_active_run_for_source(
             project_id=request.project_id,
             user_id=user_id,
@@ -504,6 +510,17 @@ class AgentPlatformService:
             self.db.commit()
             self.db.refresh(active_run)
             return active_run, "already_active"
+        if is_generation and source and source.kind in DOCUMENT_SOURCE_KINDS:
+            readiness = inspect_generation_source(source)
+            if not readiness["ready"]:
+                return None, f"invalid_run_input:{readiness['error']}"
+        execution_contract = build_execution_contract(
+            workflow=workflow,
+            execution=execution,
+            definitions=self.definitions,
+            runtime_registry_signature=runtime_registry_signature(),
+            model_client=get_client_for_user(user_id, self.db),
+        )
         run = AgentRun(
             user_id=user_id,
             project_id=request.project_id,
@@ -519,7 +536,8 @@ class AgentPlatformService:
             ),
             output_payload={},
         )
-        self.db.add(run)
+        if not self.runs.stage_run(run, workflow.workflow_key):
+            return None, "invalid_run_input:评测来源必须是当前项目下的生成 Run"
         if dispatch:
             if self._start_worker is None:
                 raise RuntimeError("Agent Run 未配置后台执行器")
@@ -593,6 +611,22 @@ class AgentPlatformService:
             context_feedback=context_feedback,
         )
 
+    def get_generation_source_readiness(
+        self, *, project_id: int, user_id: int, requirement_doc_id: int,
+        requirement_source_kind: str = KNOWLEDGE_DOCUMENT_KIND,
+    ) -> tuple[dict[str, Any] | None, str]:
+        if self.projects.get_owned_project(project_id=project_id, user_id=user_id) is None:
+            return None, "project_not_found"
+        try:
+            source = self.runs.resolve_source_snapshot(
+                project_id=project_id, user_id=user_id, current_only=True, input_payload={
+                    "requirement_doc_id": requirement_doc_id, "requirement_source_kind": requirement_source_kind,
+                },
+            )
+        except ValueError as error:
+            return {"ready": False, "error": str(error), "warnings": []}, "checked"
+        return inspect_generation_source(source), "checked"
+
     def get_generation_reuse_candidate(
         self,
         *,
@@ -600,15 +634,10 @@ class AgentPlatformService:
         user_id: int,
         workflow_key: str,
         requirement_doc_id: int,
+        requirement_source_kind: str = KNOWLEDGE_DOCUMENT_KIND,
     ) -> tuple[dict[str, Any] | None, str]:
         if self.projects.get_owned_project(project_id=project_id, user_id=user_id) is None:
             return None, "project_not_found"
-        document = self.documents.get_project_doc(
-            project_id=project_id,
-            doc_id=requirement_doc_id,
-        )
-        if document is None:
-            return None, "document_not_found"
         workflow = self.definitions.get_workflow(
             project_id=project_id,
             workflow_key=workflow_key,
@@ -616,15 +645,18 @@ class AgentPlatformService:
         if workflow is None:
             return None, "workflow_not_found"
         try:
-            current_source = SourceSnapshot.from_document(document)
+            current_source = self.runs.resolve_source_snapshot(project_id=project_id, user_id=user_id, current_only=True, input_payload={
+                "requirement_doc_id": requirement_doc_id, "requirement_source_kind": requirement_source_kind,
+            })
             run = latest_successful_run_for_source(
                 self.runs,
                 project_id=project_id, user_id=user_id,
                 workflow_key=workflow_key, source=current_source,
+                document_ids={requirement_doc_id},
             )
         except ValueError as exc:
             return None, f"invalid_run_input:{exc}"
-        if run is None:
+        if run is None or run.generation_number is None:
             return None, "not_found"
 
         artifact = persisted_test_generation_result(run)
@@ -632,6 +664,7 @@ class AgentPlatformService:
         test_cases = artifact.get("test_cases") if isinstance(artifact, dict) else []
         return {
             "run_id": int(run.id),
+            "generation_number": run.generation_number,
             "source_filename": source.filename if source else "",
             "case_count": len(test_cases) if isinstance(test_cases, list) else 0,
         }, "found"
@@ -670,10 +703,18 @@ class AgentPlatformService:
             (run.run_context or {}).get("runtime_registry_signature") or ""
         )
         if not expected_signature or expected_signature != runtime_registry_signature():
+            # 已关闭预算的终态即使经过升级，也应返回原运行的准入依据。
+            node = self.runs.latest_node_run(run_id=run.id, node_key=run.current_node_key) if run.current_node_key else None
+            if node is not None and node.error_message == run.error_message:
+                if reason := _closed_budget_retry_reason(node, run):
+                    return None, reason
             return None, "run_version_mismatch"
+        self.runs.lock_run_creation(project_id=run.project_id, user_id=user_id)
         try:
             source = persisted_source_snapshot(run)
-            current_source = self.runs.resolve_source_snapshot(project_id=run.project_id, input_payload=run.input_payload)
+            current_source = self.runs.resolve_source_snapshot(
+                project_id=run.project_id, input_payload=run.input_payload, user_id=user_id, current_only=True,
+            )
             if current_source is not None:
                 if source is None:
                     return None, "run_source_snapshot_missing"
@@ -685,7 +726,6 @@ class AgentPlatformService:
         workflow = self.db.get(AgentWorkflowDefinition, run.workflow_definition_id)
         if workflow is None:
             return None, "workflow_not_found"
-        self.runs.lock_run_creation(project_id=run.project_id, user_id=user_id)
         active_run = self.runs.get_active_run_for_source(
             project_id=run.project_id, user_id=user_id,
             workflow_key=workflow.workflow_key, source=source,
@@ -757,11 +797,15 @@ class AgentPlatformService:
                     compact_checkpoint(item.node_run)
         except ValueError:
             return None, "run_checkpoint_version_mismatch"
-        # 续跑继承原预算；已明确耗尽的检查点不能创建注定失败的新任务。
-        if any(item.node_run.status != "success" and
-               (item.node_run.sdk_state or {}).get("retry_exhausted") is True
-               for item in checkpoints):
-            return None, "run_retry_budget_exhausted"
+        for item in checkpoints:
+            state = item.node_run.sdk_state or {}
+            if item.node_run.status == "success" or state.get("retry_exhausted") is not True:
+                continue
+            if reason := _closed_budget_retry_reason(item.node_run, run):
+                return None, reason
+            if state.get("last_failure_kind") == "run_deadline":
+                return None, "run_retry_deadline_exhausted"
+            return None, "run_retry_checkpoint_closed"
         successful_output_count = sum(
             item.node_run.status == "success" for item in checkpoints
         )
@@ -781,7 +825,8 @@ class AgentPlatformService:
             output_payload={},
             parent_run_id=run.id,
         )
-        self.db.add(retry)
+        if not self.runs.stage_run(retry, workflow.workflow_key):
+            return None, "invalid_run_input:评测来源必须是当前项目下的生成 Run"
         self.db.flush()
         partial_map_count = sum(item.has_partial_map_output for item in checkpoints)
         repair_node_count = sum(item.has_repair_state for item in checkpoints)

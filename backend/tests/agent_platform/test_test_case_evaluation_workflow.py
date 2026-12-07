@@ -15,10 +15,12 @@ def test_test_case_evaluation_uses_native_agent_workflow() -> None:
     assert spec["workflow_key"] == "test_case_evaluation"
 
     graph = WorkflowGraph.model_validate(spec["definition"])
-    assert [node.node_key for node in graph.execution_order()] == [
-        "evaluate",
-        "persist",
-    ]
+    nodes = {node.node_key: node for node in graph.execution_order()}
+    assert set(nodes) == {"prepare", "cases", "assemble", "targets", "evaluate", "persist"}
+    assert nodes["cases"].node_type == "agent_map"
+    assert nodes["assemble"].depends_on == ["cases"]
+    assert nodes["targets"].depends_on == nodes["evaluate"].depends_on == ["assemble"]
+    assert {"targets", "evaluate"} <= set(nodes["persist"].depends_on)
     assert graph.output_node_key == "persist"
 
 
@@ -30,11 +32,16 @@ def test_real_run91_group_metrics_skip_and_receipt_completeness():
     evidence = data["evidence"]
     report = _build_evaluation_result(evidence, inputs)
     baseline = report["requirement_baseline"]
-    assert len(baseline["groups"]) == 49 and len(baseline["requirement_points"]) == 47
-    assert [g["manual_refs"] for g in baseline["groups"] if g["excluded"]] == [["H26"], ["H28"]]
-    assert (baseline["generated_coverage_count"], baseline["modified_coverage_count"]) == (44, 42)
-    assert report["metrics"] == {"precision": round(42 / 44, 4), "recall": 1.0,
-                                 "f1_score": round(84 / 86, 4), "coverage_jaccard": round(42 / 44, 4)}
+    assert len(baseline["groups"]) == len(baseline["requirement_points"]) == 49
+    assert not any(g["excluded"] for g in baseline["groups"])
+    assert baseline["invalid_cases"]["manual_refs"] == ["H26", "H28"]
+    for source_row, scored_row in zip(evidence["groups"], baseline["groups"], strict=True):
+        if source_row["manual_refs"] in (["H26"], ["H28"]):
+            assert scored_row["manual"] == "missing" and not scored_row["manual_refs"]
+            assert scored_row["point"] in baseline["human_requirement_gaps"]
+    assert (baseline["generated_coverage_count"], baseline["modified_coverage_count"]) == (46, 42)
+    assert report["metrics"] == {"precision": round(42 / 46, 4), "recall": 1.0,
+                                 "f1_score": round(84 / 88, 4), "coverage_jaccard": round(42 / 46, 4)}
     assert len(report["defect_analysis"]["modifications"]) == 1
     with pytest.raises(ValueError, match="遗漏"):
         _build_evaluation_result({**evidence, "groups": evidence["groups"][:-1]}, inputs)
@@ -58,3 +65,21 @@ def test_real_assertions_distinguish_the_same_transition_across_two_deliveries()
         if group["assertion"]["verdict"] == "missing_trigger":
             with pytest.raises(ValueError, match="不能判为完整覆盖"):
                 _validate_assertion({**group, "agent": "full"}, cases)
+
+
+def test_real_run92_coverage_can_be_scored_without_the_manual_reference():
+    path = Path(__file__).with_name("fixtures") / "run92_run93_assertion_evidence_real.json"
+    receipt = next(row for row in json.loads(path.read_text(encoding="utf-8")) if row["evaluation_run_id"] == 92)
+    observed = receipt["group"]
+    inputs = {
+        "baseline_groups": [observed["point"]],
+        "generated_cases": receipt["generated_cases"],
+        "reference_content": "",
+    }
+    generated_only = {**observed, "point": "G1", "manual": "missing", "manual_refs": [], "difference": "none"}
+    report = _build_evaluation_result({"groups": [generated_only], "summary": observed["reason"]}, inputs)
+    assert report["requirement_baseline"]["generated_coverage_count"] == 1
+    assert report["requirement_baseline"]["modified_coverage_rate"] is None
+    assert all(value is None for value in report["metrics"].values())
+    with pytest.raises(ValueError, match="未提供人工稿"):
+        _build_evaluation_result({"groups": [{**observed, "point": "G1"}], "summary": observed["reason"]}, inputs)

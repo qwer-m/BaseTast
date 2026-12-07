@@ -260,7 +260,25 @@ def _event(
 def _persistent_error_message(exc: Exception, *, max_chars: int = 4000) -> str:
     """限制数据库错误摘要长度，完整大对象不得进入运行错误列。"""
 
-    return f"{type(exc).__name__}: {safe_transport_message(exc) or str(exc)}"[:max_chars]
+    return f"{type(exc).__name__}: {_agent_execution_error_message(exc)}"[:max_chars]
+
+
+def _agent_execution_error_message(exc: Exception) -> str:
+    if isinstance(exc, _RunDeadlineExceeded):
+        return str(exc)
+    return safe_transport_message(exc) or str(exc)
+
+
+def _classify_expired_stage_timeout(run: AgentRun, node_key: str, exc: Exception) -> Exception:
+    """SDK 会话在平台截止点被取消时，按实际阶段截止归类并保留底层请求观测。"""
+    if not isinstance(exc, TimeoutError) or isinstance(exc, _RunDeadlineExceeded):
+        return exc
+    try:
+        _ensure_run_deadline(run, node_key=node_key)
+    except _RunDeadlineExceeded as deadline:
+        deadline.__cause__ = exc
+        return deadline
+    return exc
 
 
 def _refresh_run_is_cancelled(
@@ -1752,6 +1770,7 @@ def _execute_node_with_retry(
             if latest is None or latest.status != "running":
                 raise
 
+            exc = _classify_expired_stage_timeout(active_run, node.node_key, exc)
             latest.status = "failed"
             latest.error_message = _persistent_error_message(exc)
             latest.finished_at = db_utc_now()
@@ -1796,7 +1815,7 @@ def _execute_node_with_retry(
                 "retryable": decision.retryable,
                 "error_type": type(exc).__name__,
                 "failure_kind": decision.failure_kind,
-                "message": (safe_transport_message(exc) or str(exc))[:1000],
+                "message": _agent_execution_error_message(exc)[:1000],
             }
             if error_diagnostic:
                 failed_event_payload["error_diagnostic"] = error_diagnostic
@@ -3776,9 +3795,14 @@ def _finalize_workflow_success(
     claimed_token: str | None,
     output_node_key: str,
     dependency_outputs: dict[str, dict[str, Any]],
+    *,
+    workflow_key: str,
 ) -> dict[str, Any]:
     """校验 Run 仍由当前 worker 持有，并持久化工作流成功结果。"""
 
+    # 与创建和续跑保持相同的锁顺序，允许不同 Worker 安全提交同一项目的生成稿。
+    if workflow_key == "test_generation":
+        repo.lock_run_creation(project_id=run.project_id, user_id=run.user_id)
     current_run = repo.get_run_for_update(run_id=run.id)
     if current_run is None:
         return {"status": "not_found", "run_id": run_id}
@@ -3790,12 +3814,15 @@ def _finalize_workflow_success(
     current_run.output_payload = {
         "result": dependency_outputs[output_node_key],
     }
+    payload = {"output_node_key": output_node_key}
+    if workflow_key == "test_generation":
+        payload["generation_number"] = repo.number_completed_generation(current_run)
     transition_run(
         repo,
         current_run,
         "success",
         event_type="run_completed",
-        payload={"output_node_key": output_node_key},
+        payload=payload,
         now=db_utc_now(),
     )
     repo.db.commit()
@@ -3848,7 +3875,7 @@ def _handle_workflow_exception(
         payload={
             "error_type": type(exc).__name__,
             "failure_kind": _agent_failure_kind(exc),
-            "message": (safe_transport_message(exc) or str(exc))[:1000],
+            "message": _agent_execution_error_message(exc)[:1000],
         },
         node_run_id=latest.id if latest is not None else None,
     )
@@ -3925,6 +3952,7 @@ def run_agent_workflow(
             claimed_token,
             output_node_key,
             dependency_outputs,
+            workflow_key=workflow.workflow_key,
         )
     except ConflictConfirmationRequired as pause:
         repo.db.rollback()

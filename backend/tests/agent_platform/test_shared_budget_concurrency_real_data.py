@@ -95,8 +95,11 @@ def test_real_run52_pending_pressure_waits_then_unknowns_still_fail_without_refu
         assert not waiting.done() and hooks.snapshot() == before
         for current in contexts:
             hooks.interrupt_requests(execution_context=current.context)
-        with pytest.raises(AgentExecutionBudgetExceeded):
+        with pytest.raises(AgentExecutionBudgetExceeded) as rejected:
             await asyncio.wait_for(waiting, timeout=1)
+        message = str(rejected.value)
+        assert "实际已用 1,685,033，剩余 26,769，本次申请 51,578" in message
+        assert "另有 288,198 的预算占用尚无完整用量回执" in message
         assert hooks.snapshot() == real_records["run52"]["final"]
     asyncio.run(check())
 
@@ -165,7 +168,7 @@ def test_attempt_count_exhaustion_does_not_wait_for_token_settlement(real_record
         # 只注入执行计数边界，不伪称实际产生了这些模型请求或新的业务数据。
         hooks._charged["attempted_requests"] = hooks._limits["attempted_requests"]
         before = hooks.snapshot()
-        with pytest.raises(AgentExecutionBudgetExceeded, match="attempted_requests"):
+        with pytest.raises(AgentExecutionBudgetExceeded, match="实际已用 160，剩余 0，本次申请 1"):
             await asyncio.wait_for(hooks._reserve_request(waiting_context, target), timeout=1)
         assert hooks.snapshot() == before
     asyncio.run(check())

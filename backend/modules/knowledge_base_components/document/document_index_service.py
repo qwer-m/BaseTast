@@ -11,6 +11,7 @@ from core.cache_layer.chroma_client import DEFAULT_EMBED_MAX_CHARS
 from core.db.model_defs import KnowledgeDocument
 from modules.knowledge_base_components.adapters.chroma_vector_store import get_vector_store
 from modules.knowledge_base_components.ports.vector_store_port import VectorStorePort
+from modules.knowledge_base_components.repositories.knowledge_document_repository import MARKDOWN_DOC_TYPE
 from modules.knowledge_base_components.document.document_asset_service import (
     detect_high_confidence_page_continuations,
     document_page_layout,
@@ -51,6 +52,20 @@ def build_document_index_chunks(
     default_biz_key: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, str]:
     """按文档类型生成向量索引分块及业务元数据。"""
+    if doc_type == MARKDOWN_DOC_TYPE:
+        # 保留原文区间，按换行优先分段，避免分词重排后无法引用。
+        chunks = []
+        start = 0
+        while start < len(content):
+            end = min(start + DEFAULT_EMBED_MAX_CHARS, len(content))
+            if end < len(content):
+                newline = content.rfind("\n", start + DEFAULT_EMBED_MAX_CHARS // 2, end)
+                if newline >= 0:
+                    end = newline + 1
+            if value := content[start:end].strip():
+                chunks.append({"chunk_text": value, "metadata": {}})
+            start = end
+        return chunks, default_module, default_biz_key or extract_biz_key(content, default_module or "")
     normalized_content = _clean_content_text(content)
     chunk_objects = BusinessChunkerDispatcher().chunk(doc_type, normalized_content)
     if not chunk_objects:
@@ -394,10 +409,10 @@ def reindex_document_from_persisted_content(
     stored_hash = str(doc.content_hash or "").strip().lower()
     if not stored_hash or stored_hash != asset_hash:
         raise ValueError(f"文档资产与记录指纹不一致: doc_id={doc.id}")
-    raw_chunks, module_hint, doc_biz_key = build_document_asset_index_chunks(
-        doc=doc,
-        manifest=manifest,
-    )
+    if doc.doc_type == MARKDOWN_DOC_TYPE:
+        raw_chunks, module_hint, doc_biz_key = build_document_index_chunks(content=content, doc_type=MARKDOWN_DOC_TYPE)
+    else:
+        raw_chunks, module_hint, doc_biz_key = build_document_asset_index_chunks(doc=doc, manifest=manifest)
     summary_chunks = None
     if summary.strip() and summary.strip() != content.strip():
         summary_chunks, _, _ = build_document_index_chunks(

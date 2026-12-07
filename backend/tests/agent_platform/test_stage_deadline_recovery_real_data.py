@@ -104,6 +104,17 @@ def test_expired_original_stage_has_no_new_model_session(records, monkeypatch):
     with pytest.raises(runtime._RunDeadlineExceeded, match="阶段预算"):
         runtime._ensure_run_deadline(run, node_key=stage.node_key)
 
+    sdk_timeout = TimeoutError("Agent 会话等待超时")
+    error = runtime._classify_expired_stage_timeout(run, stage.node_key, sdk_timeout)
+    assert isinstance(error, runtime._RunDeadlineExceeded) and error.__cause__ is sdk_timeout
+    assert runtime._agent_failure_kind(error) == "run_deadline"
+    assert not runtime._is_retryable_agent_error(error)
+    assert "已达到阶段预算" in runtime._persistent_error_message(error)
+
+    monkeypatch.setattr(runtime, "db_utc_now", lambda: nodes[0].started_at)
+    assert runtime._classify_expired_stage_timeout(run, stage.node_key, sdk_timeout) is sdk_timeout
+    assert runtime._is_retryable_agent_error(sdk_timeout)
+
 
 def test_real_repository_first_start_and_claim_do_not_reset_deadline_or_usage(records, monkeypatch):
     run, nodes, stage = records

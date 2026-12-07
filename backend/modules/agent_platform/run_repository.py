@@ -8,18 +8,22 @@ from sqlalchemy.orm import Session, load_only
 
 from core.db.model_defs import (
     AgentApproval,
+    AgentEvaluationRound,
+    AgentGenerationNumber,
     AgentNodeRun,
     AgentRun,
     AgentRunEvent,
     AgentWorkflowDefinition,
     Project,
 )
-from modules.knowledge_base_components.repositories.knowledge_document_repository import KnowledgeDocumentRepository
 from .definition_repository import AgentDefinitionRepository
+from .generation_documents import get_requirement_document
 from .input_snapshots import pack_node_input, restore_node_input
 from .lifecycle import ACTIVE_RUN_STATUSES
+from .results import persisted_test_generation_result
 from .sources import (
-    RunSourceRecord, SourceSnapshot, historical_run_source_key, source_snapshot_columns,
+    KNOWLEDGE_DOCUMENT_KIND, RunSourceRecord, SourceSnapshot, historical_run_source_key, persisted_source_snapshot,
+    source_snapshot_columns,
 )
 from .usage import interrupt_node_pending_requests
 
@@ -30,13 +34,57 @@ class AgentRunRepository:
     def __init__(self, db: Session) -> None:
         self.db: Session = db
         self._definitions: AgentDefinitionRepository = AgentDefinitionRepository(db)
-        self._documents = KnowledgeDocumentRepository(db)
 
     def lock_run_creation(self, *, project_id: int, user_id: int) -> None:
         """创建与续跑共用项目行锁，跨工作流版本也只能原子地创建一个同源运行。"""
         self.db.query(Project.id).filter(
             Project.id == project_id, Project.user_id == user_id,
         ).with_for_update().one()
+
+    def stage_run(self, run: AgentRun, workflow_key: str) -> bool:
+        """运行与编号在同一事务落库，评测轮次只由所属生成稿分配。"""
+        if workflow_key == "test_case_evaluation":
+            source_id = run.input_payload["source_run_id"]
+            generation = self.db.query(AgentGenerationNumber).join(AgentRun, AgentRun.id == AgentGenerationNumber.run_id).filter(
+                AgentGenerationNumber.run_id == source_id,
+                AgentRun.project_id == run.project_id, AgentRun.user_id == run.user_id,
+                AgentRun.status == "success",
+            ).populate_existing().with_for_update().one_or_none()
+            if generation is None:
+                return False
+            generation.evaluation_count += 1
+            self.db.add(run)
+            self.db.flush()
+            self.db.add(AgentEvaluationRound(run_id=run.id, source_run_id=source_id, round=generation.evaluation_count))
+        else:
+            self.db.add(run)
+        return True
+
+    def number_completed_generation(self, run: AgentRun) -> int:
+        """调用方已持有项目和 Run 行锁；编号与成功状态在同一事务提交。"""
+        artifact = persisted_test_generation_result(run) or {}
+        cases = artifact.get("test_cases")
+        target = (run.input_payload or {}).get("case_budget")
+        if (type(target) is not int or target < 1 or not isinstance(cases, list) or len(cases) != target
+                or artifact.get("target_count") != target or artifact.get("case_count") != target
+                or artifact.get("target_met") is not True
+                or (artifact.get("final_review") or {}).get("approved") is not True):
+            raise ValueError("生成未完整交付或尚未通过独立评审，不能分配正式编号")
+        source = persisted_source_snapshot(run)
+        if source is None:
+            raise ValueError("生成稿缺少冻结需求，不能分配正式编号")
+        existing = self.db.get(AgentGenerationNumber, run.id)
+        if existing is not None:
+            return existing.number
+        latest = self.db.query(AgentGenerationNumber.number).filter(
+            AgentGenerationNumber.project_id == run.project_id,
+            AgentGenerationNumber.source_key == source.generation_scope,
+        ).order_by(AgentGenerationNumber.number.desc()).with_for_update().first()
+        number = (latest[0] if latest else 0) + 1
+        self.db.add(AgentGenerationNumber(
+            run_id=run.id, project_id=run.project_id, source_key=source.generation_scope, number=number,
+        ))
+        return number
 
     def get_run(self, *, run_id: int) -> AgentRun | None:
         return self.db.query(AgentRun).filter(AgentRun.id == run_id).first()
@@ -70,6 +118,8 @@ class AgentRunRepository:
             .options(
                 load_only(
                     AgentRun.id,
+                    AgentRun.generation_number,
+                    AgentRun.evaluation_round,
                     AgentRun.project_id,
                     AgentRun.user_id,
                     AgentRun.workflow_definition_id,
@@ -176,13 +226,20 @@ class AgentRunRepository:
             .first()
         )
 
-    def resolve_source_snapshot(self, *, project_id: int, input_payload: dict[str, Any]) -> SourceSnapshot | None:
+    def resolve_source_snapshot(
+        self, *, project_id: int, input_payload: dict[str, Any], user_id: int | None = None,
+        current_only: bool = False,
+    ) -> SourceSnapshot | None:
         document_id = input_payload.get("requirement_doc_id")
         if document_id is not None:
-            document = self._documents.get_project_doc(project_id=project_id, doc_id=int(document_id))
+            kind = input_payload.get("requirement_source_kind", KNOWLEDGE_DOCUMENT_KIND)
+            document = get_requirement_document(
+                self.db, project_id=project_id, document_id=int(document_id), kind=kind, user_id=user_id,
+                current_only=current_only,
+            )
             if document is None:
                 raise ValueError("需求文档不存在或无权访问")
-            return SourceSnapshot.from_document(document)
+            return SourceSnapshot.from_document(document, kind=kind)
         requirement = str(input_payload.get("requirement") or "").strip()
         return SourceSnapshot.from_text(requirement) if requirement else None
 
@@ -544,6 +601,43 @@ class AgentRunRepository:
             .order_by(AgentApproval.id.asc())
             .all()
         )
+
+    def list_pending_confirmations(
+        self, *, user_id: int
+    ) -> list[tuple[int, str, int | None, AgentApproval, list[AgentApproval]]]:
+        """读取当前用户的全局待办，避免逐项目加载运行及节点详情。"""
+        rows = (
+            self.db.query(Project.id, Project.name, AgentRun.generation_number, AgentApproval)
+            .select_from(AgentApproval)
+            .join(AgentRun, AgentRun.id == AgentApproval.run_id)
+            .join(Project, Project.id == AgentRun.project_id)
+            .join(AgentWorkflowDefinition, AgentWorkflowDefinition.id == AgentRun.workflow_definition_id)
+            .filter(
+                Project.user_id == user_id,
+                AgentRun.user_id == user_id,
+                AgentWorkflowDefinition.workflow_key == "test_generation",
+                AgentRun.status == "waiting_approval",
+                AgentApproval.status == "pending",
+                AgentApproval.request_payload["kind"].as_string() == "source_conflicts",
+            )
+            .order_by(AgentApproval.requested_at.desc(), AgentApproval.id.desc())
+            .all()
+        )
+        if not rows:
+            return []
+        history_by_node = {approval.node_run_id: [] for _, _, _, approval in rows}
+        history = self.db.query(AgentApproval).options(load_only(
+            AgentApproval.id, AgentApproval.run_id, AgentApproval.node_run_id, AgentApproval.status,
+            AgentApproval.request_payload, AgentApproval.decision_payload,
+        )).filter(
+            AgentApproval.node_run_id.in_(history_by_node),
+            AgentApproval.status == "approved", AgentApproval.decided_by_user_id == user_id,
+            AgentApproval.request_payload["kind"].as_string() == "source_conflicts",
+        )
+        for earlier in history:
+            history_by_node[earlier.node_run_id].append(earlier)
+        return [(project_id, name, number, approval, history_by_node[approval.node_run_id])
+                for project_id, name, number, approval in rows]
 
     def append_event(
         self,

@@ -65,8 +65,6 @@ def evaluation_input_identity(
     if not isinstance(generated_cases, list) or input_payload_hash(generated_cases) != input_payload_hash(source_cases):
         raise ValueError("评测生成用例与源运行已交付版本不一致")
     reference_content = str(inputs.get("reference_content") or "")
-    if not reference_content.strip():
-        raise ValueError("评测反馈缺少人工最终用例")
     return {
         "source_run_id": int(source_run.id),
         "evaluation_run_id": int(evaluation_run.id),
@@ -119,7 +117,7 @@ def difference_candidate_contents(identity: dict[str, Any], evaluation: dict[str
 def stage_evaluation_feedback(
     context: Any, *, source_run_id: int, evaluation: dict[str, Any],
 ) -> list[int]:
-    """与评测产物共用事务；锁定评测运行，使工具重放不会重复建立反馈候选。"""
+    """核对正式评测输入，并在同一事务内记录有人工依据的差异。"""
 
     from modules.knowledge_base_components.context.context_memory_repository import ContextMemoryRepository
 
@@ -127,6 +125,8 @@ def stage_evaluation_feedback(
     if evaluation_run is None or evaluation_run.project_id != context.project_id or evaluation_run.user_id != context.user_id:
         raise LookupError("当前评测运行不存在或不属于当前用户和项目")
     identity = evaluation_input_identity(context.db, evaluation_run=evaluation_run, source_run_id=source_run_id)
+    if not str((evaluation_run.input_payload or {}).get("reference_content") or "").strip():
+        return []
     repository = ContextMemoryRepository(context.db)
     record_ids: list[int] = []
     for content in difference_candidate_contents(identity, evaluation):

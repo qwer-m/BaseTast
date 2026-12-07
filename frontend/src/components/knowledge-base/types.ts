@@ -44,9 +44,17 @@ export type DragTarget = {
   position: "before" | "after";
 };
 
+export const MARKDOWN_DOC_TYPE = "markdown";
+export const uploadableDocTypes = ["requirement", "test_case", MARKDOWN_DOC_TYPE] as const;
+
+export const isMarkdownFilename = (filename: string) => filename.toLowerCase().endsWith(".md");
+export const isRequirementDocType = (docType?: string) =>
+  docType !== undefined && ["requirement", "product_requirement", "incomplete"].includes(docType);
+
 export const docTypeMap: Record<string, string> = {
   requirement: "需求文档",
   test_case: "测试用例",
+  [MARKDOWN_DOC_TYPE]: "MD 文档",
   prototype: "原型图",
   product_requirement: "产品需求",
   incomplete: "残缺文档",
@@ -55,6 +63,7 @@ export const docTypeMap: Record<string, string> = {
 export const docTypeColor: Record<string, string> = {
   requirement: "primary",
   test_case: "success",
+  [MARKDOWN_DOC_TYPE]: "info",
   prototype: "info",
   product_requirement: "primary",
   incomplete: "warning",

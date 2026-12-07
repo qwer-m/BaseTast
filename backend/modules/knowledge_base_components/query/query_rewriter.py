@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from typing import List
+import unicodedata
 
 # 常见停用词：用于降低无信息量词语对改写结果的干扰。
 STOP_WORDS = {
@@ -48,31 +48,47 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
 
 
-def _extract_keywords(text: str, limit: int = 8) -> list[str]:
-    """
-    提取关键词/实体片段。
+_CJK_RANGE = r"\u3400-\u9fff"
+_WORD = re.compile(fr"([{_CJK_RANGE}]+)|([^\W{_CJK_RANGE}]+)")
 
-    规则说明：
-    1. 中文连续词（长度>=2）优先保留。
-    2. 英文/数字 token（长度>=2）保留，用于接口名、字段名、状态码等场景。
-    """
-    pattern = re.compile(r"[\u4e00-\u9fff]{2,}|[A-Za-z][A-Za-z0-9_\-]{1,}|\d{2,}")
-    raw_tokens = pattern.findall(text or "")
-    keywords: list[str] = []
-    seen: set[str] = set()
-    for token in raw_tokens:
-        t = token.strip()
-        if not t:
+
+def lexical_terms(text: str) -> list[str]:
+    """连续汉字按相邻双字匹配，其他文字保留整词，统一处理查询和原文。"""
+    terms = {}
+    for chinese, word in _WORD.findall(unicodedata.normalize("NFKC", text).casefold()):
+        if chinese:
+            for start in range(max(1, len(chinese) - 1)):
+                terms[chinese[start:start + 2]] = None
+        else:
+            terms[word] = None
+    return list(terms)
+
+
+def matched_phrases(question: str, passage: str, hits: set[str]) -> list[str]:
+    """把重叠双字拼成查询和胜出原文中都连续出现的短语，展示时保留实际词序。"""
+    body = unicodedata.normalize("NFKC", passage).casefold()
+    phrases = {}
+    for chinese, word in _WORD.findall(unicodedata.normalize("NFKC", question).casefold()):
+        if not chinese:
+            if word in hits:
+                phrases[word] = None
             continue
-        if t.lower() in STOP_WORDS:
-            continue
-        if t in seen:
-            continue
-        seen.add(t)
-        keywords.append(t)
-        if len(keywords) >= limit:
-            break
-    return keywords
+        start = 0
+        while start < len(chinese):
+            end = min(start + 2, len(chinese))
+            if chinese[start:end] not in hits:
+                start += 1
+                continue
+            while end < len(chinese) and chinese[start:end + 1] in body:
+                end += 1
+            phrases[chinese[start:end]] = None
+            start = max(start + 1, end - 1)
+    return list(phrases)
+
+
+def _extract_keywords(text: str) -> list[str]:
+    return list(dict.fromkeys(match[0] for match in _WORD.finditer(text)
+                              if match[0].casefold() not in STOP_WORDS))
 
 
 def _should_generate_generalized_rewrite(question: str) -> bool:
@@ -81,7 +97,7 @@ def _should_generate_generalized_rewrite(question: str) -> bool:
     return any(word in text for word in GENERALIZE_INTENT_WORDS)
 
 
-def rewrite_query(question: str, max_queries: int = 2) -> List[str]:
+def rewrite_query(question: str, max_queries: int = 2) -> list[str]:
     """
     生成用于扩展召回范围的查询列表。
 
@@ -95,12 +111,12 @@ def rewrite_query(question: str, max_queries: int = 2) -> List[str]:
     if not normalized:
         return []
 
-    keywords = _extract_keywords(normalized, limit=10)
+    keywords = _extract_keywords(normalized)
     candidates: list[str] = [normalized]
 
     # 改写1：关键词短语，适合提升实体召回。
     if keywords:
-        candidates.append(_normalize_text(" ".join(keywords[:6])))
+        candidates.append(_normalize_text(" ".join(keywords)))
 
     # 改写2（收紧触发）：仅规则类问题才补充泛化尾巴。
     if len(keywords) >= 2 and _should_generate_generalized_rewrite(normalized):

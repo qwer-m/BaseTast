@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from core.authn.auth import get_current_user
 from core.db.database import get_db
-from core.db.model_defs import AgentContextRecord, User
+from core.db.model_defs import AgentContextRecord, AgentEvaluationRound, User
+from modules.agent_platform.action_log import read_action_log
+from modules.agent_platform.checkpoint_storage import CheckpointStorageError
 from modules.agent_platform.contracts import (
     AgentDefinitionCreate,
     AgentRunCreate,
@@ -24,6 +27,7 @@ from modules.knowledge_base_components.context.context_requests import (
     ContextRetrievalFeedbackRequest,
 )
 from modules.knowledge_base_components.ports.context_memory_port import ContextSourceRef
+from modules.knowledge_base_components.document.offline_parse import cleanup_offline_file, save_upload_file_for_offline_parse
 from modules.agent_platform.dispatcher import start_agent_run_worker
 from modules.agent_platform.excel_export import (
     build_test_cases_excel,
@@ -31,6 +35,7 @@ from modules.agent_platform.excel_export import (
 )
 from modules.agent_platform.serialization import (
     serialize_agent,
+    serialize_approval,
     serialize_context_record,
     serialize_event,
     serialize_run,
@@ -39,6 +44,12 @@ from modules.agent_platform.serialization import (
     serialize_workflow,
 )
 from modules.agent_platform.service import AgentPlatformService
+from modules.agent_platform.generation_documents import (
+    delete_generation_document, document_payload, get_requirement_document,
+    list_generation_documents, replace_generation_document,
+)
+from modules.agent_platform.sources import GENERATION_DOCUMENT_KIND, KNOWLEDGE_DOCUMENT_KIND
+from routers.orchestration.evaluation_shared import get_owned_project
 from modules.system_components.repositories.project_repository import ProjectRepository
 
 
@@ -118,7 +129,8 @@ def _raise_result_error(reason: str) -> None:
         "definition_not_found": (404, "智能体或工具定义不存在"),
         "version_exists": (409, "相同版本已存在"),
         "run_not_retryable": (409, "当前运行状态不可重试"),
-        "run_retry_budget_exhausted": (409, "当前检查点的执行预算已耗尽，续跑不会增加额度，请创建新的生成任务"),
+        "run_retry_deadline_exhausted": (409, "当前生成已达到运行时限，请新建生成任务"),
+        "run_retry_checkpoint_closed": (409, "当前失败检查点已停止续跑，请查看本次运行的失败原因"),
         "run_source_already_active": (409, "同一需求来源已有运行正在执行，请等待完成或取消后再续跑"),
         "run_attempt_reset_forbidden": (409, "运行进行中，不能重置执行次数"),
         "run_version_mismatch": (409, "运行版本已变化，不能混用旧节点结果，请新建 Run"),
@@ -132,6 +144,9 @@ def _raise_result_error(reason: str) -> None:
         raise HTTPException(status_code=422, detail=f"工作流引用不存在: {reason.split(':', 1)[1]}")
     if reason.startswith("invalid_run_input:"):
         raise HTTPException(status_code=422, detail=f"运行输入不符合工作流契约: {reason.split(':', 1)[1]}")
+    if reason.startswith("run_retry_budget_exhausted:"):
+        detail = reason.split(":", 1)[1]
+        raise HTTPException(status_code=409, detail=f"当前检查点已停止续跑。{detail}")
     status_code, detail = mapping.get(reason, (400, reason))
     raise HTTPException(status_code=status_code, detail=detail)
 
@@ -226,7 +241,18 @@ def list_context_records(
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    return {"items": [serialize_context_record(item) for item in records]}
+    items = [serialize_context_record(item) for item in records]
+    evaluation_items = [item for item in items
+                        if item["content"].get("kind") == "test_case_evaluation_difference"
+                        and type(item["content"].get("evaluation_run_id")) is int]
+    if evaluation_items:
+        run_ids = {item["content"]["evaluation_run_id"] for item in evaluation_items}
+        rounds = {(row.run_id, row.source_run_id): row.round for row in db.query(AgentEvaluationRound).filter(
+            AgentEvaluationRound.run_id.in_(run_ids),
+        )}
+        for item in evaluation_items:
+            item["evaluation_round"] = rounds.get((item["content"]["evaluation_run_id"], item["origin_run_id"]))
+    return {"items": items}
 
 
 @router.post("/context-records", status_code=201)
@@ -407,10 +433,28 @@ def get_active_run(
     return {"run": serialize_run_summary(run) if run is not None else None}
 
 
+@router.get("/runs/source-readiness")
+def get_generation_source_readiness(
+    project_id: int = Query(gt=0),
+    requirement_doc_id: int = Query(gt=0),
+    requirement_source_kind: str = KNOWLEDGE_DOCUMENT_KIND,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    readiness, reason = _service(db).get_generation_source_readiness(
+        project_id=project_id, user_id=current_user.id, requirement_doc_id=requirement_doc_id,
+        requirement_source_kind=requirement_source_kind,
+    )
+    if readiness is None:
+        _raise_result_error(reason)
+    return readiness
+
+
 @router.get("/runs/reuse-candidate")
 def get_generation_reuse_candidate(
     project_id: int = Query(gt=0),
     requirement_doc_id: int = Query(gt=0),
+    requirement_source_kind: str = KNOWLEDGE_DOCUMENT_KIND,
     workflow_key: str = Query(default="test_generation", min_length=1, max_length=120),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -420,10 +464,67 @@ def get_generation_reuse_candidate(
         user_id=current_user.id,
         workflow_key=workflow_key,
         requirement_doc_id=requirement_doc_id,
+        requirement_source_kind=requirement_source_kind,
     )
     if reason not in {"found", "not_found"}:
         _raise_result_error(reason)
     return {"candidate": candidate}
+
+
+@router.get("/requirements")
+def generation_requirements(
+    project_id: int = Query(gt=0), history: bool = False,
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    get_owned_project(project_id, db, current_user.id)
+    return {"documents": list_generation_documents(db, project_id=project_id, user_id=current_user.id, history=history)}
+
+
+@router.post("/requirements")
+async def upload_generation_requirement(
+    project_id: int = Form(..., gt=0), file: UploadFile = File(...),
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    user_id = current_user.id
+    get_owned_project(project_id, db, user_id)
+    db.rollback()
+    path, content_hash = await save_upload_file_for_offline_parse(file)
+    try:
+        doc, duplicate = await run_in_threadpool(
+            replace_generation_document, db, project_id=project_id, user_id=user_id,
+            filename=file.filename or "", file_path=path, content_hash=content_hash,
+        )
+        return {"success": True, "duplicate": duplicate, **document_payload(doc)}
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    finally:
+        cleanup_offline_file(path)
+
+
+@router.get("/requirements/{document_id}")
+def get_generation_requirement(
+    document_id: int, project_id: int = Query(gt=0),
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    get_owned_project(project_id, db, current_user.id)
+    doc = get_requirement_document(db, project_id=project_id, document_id=document_id,
+                                   user_id=current_user.id, kind=GENERATION_DOCUMENT_KIND)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="工作台需求不存在")
+    return document_payload(doc)
+
+
+@router.delete("/requirements/{document_id}", status_code=204)
+def remove_generation_requirement(
+    document_id: int, project_id: int = Query(gt=0),
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    try:
+        delete_generation_document(db, project_id=project_id, user_id=current_user.id, document_id=document_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
 
 
 @router.post("/runs", status_code=202)
@@ -578,6 +679,18 @@ def list_run_events(
     }
 
 
+@router.get("/runs/{run_id}/events/{sequence}/action-log")
+def get_run_action_log(
+    run_id: int, sequence: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    if _service(db).get_run_summary(run_id=run_id, user_id=current_user.id) is None:
+        raise HTTPException(status_code=404, detail="运行记录不存在")
+    try:
+        return read_action_log(db, run_id=run_id, sequence=sequence)
+    except CheckpointStorageError as error:
+        raise HTTPException(status_code=409, detail="该行动回执暂时无法读取") from error
+
+
 @router.post("/runs/{run_id}/retry", status_code=202)
 def retry_run(
     run_id: int,
@@ -615,6 +728,23 @@ def reset_run_attempt(
     if value is None:
         _raise_result_error(reason)
     return {"run": _run_payload(service, value), "status": reason}
+
+
+@router.get("/approvals/pending")
+def list_pending_confirmations(
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    confirmations = _service(db).runs.list_pending_confirmations(user_id=current_user.id)
+    return {
+        "items": [
+            {"project_id": project_id, "project_name": project_name, "generation_number": number,
+             "approval": serialize_approval(approval, history=history)}
+            for project_id, project_name, number, approval, history in confirmations
+        ],
+    }
 
 
 @router.post("/approvals/{approval_id}/decision")

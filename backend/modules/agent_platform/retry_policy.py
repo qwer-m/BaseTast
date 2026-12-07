@@ -5,7 +5,8 @@ from copy import deepcopy
 import re
 from typing import Any
 
-from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
+from httpx import NetworkError, RemoteProtocolError, TimeoutException
+from openai import APIConnectionError, APIError, APITimeoutError, InternalServerError, RateLimitError
 
 
 TRANSIENT_ATTEMPT_BUDGET = 4
@@ -15,6 +16,12 @@ CONCURRENCY_PRESSURE_FAILURE_KINDS = frozenset(
 MODEL_ROUTE_HEALTH_FAILURE_KINDS = frozenset(
     {*CONCURRENCY_PRESSURE_FAILURE_KINDS, "empty_output", "json_syntax", "output_degeneration"}
 )
+_STREAM_OVERLOAD_MESSAGE = "our servers are currently overloaded. please try again later."
+_TERMINAL_STREAM_CODES = frozenset({
+    "authentication_error", "permission_error", "invalid_request_error", "invalid_api_key",
+    "insufficient_quota", "billing_error", "billing_hard_limit_reached", "model_not_found",
+    "context_length_exceeded", "content_policy_violation",
+})
 
 
 @dataclass
@@ -97,12 +104,33 @@ def restorable_sdk_state(node_run: Any, *, destination_run_id: int | None = None
     return deepcopy(state)
 
 
+def model_stream_error_reason(error: BaseException) -> str | None:
+    """识别只会在已建立的响应流中出现的断开和错误帧。"""
+    if isinstance(error, (NetworkError, RemoteProtocolError)) and getattr(error, "model_response_stream_interrupted", False):
+        return "upstream_stream_interrupted"
+    if type(error) is not APIError:
+        return None
+    if " ".join(str(error.message).split()).casefold() == _STREAM_OVERLOAD_MESSAGE:
+        return "upstream_overloaded"
+    if not getattr(error, "model_stream_error_frame", False):
+        return None
+    if any(isinstance(value, str) and value.casefold() in _TERMINAL_STREAM_CODES
+           for value in (error.code, error.type)):
+        return None
+    body = error.body if isinstance(error.body, dict) else {}
+    status = body.get("status_code", body.get("status"))
+    if type(status) is int and 400 <= status < 500 and status not in {408, 429}:
+        return None
+    return "upstream_stream_interrupted"
+
+
 def model_transport_failure_kind(error: Exception) -> str | None:
     """批次收敛与节点重试共用同一份上游暂态故障分类。"""
 
-    if isinstance(error, (TimeoutError, APITimeoutError)):
+    if isinstance(error, (TimeoutError, APITimeoutError, TimeoutException)):
         return "timeout"
-    if isinstance(error, (ConnectionError, APIConnectionError)):
+    # HTTP 响应流开始后发生的断连会跳过 SDK 的连接异常包装。
+    if isinstance(error, (ConnectionError, APIConnectionError, NetworkError, RemoteProtocolError)):
         return "connection"
     if isinstance(error, RateLimitError):
         return "rate_limit"
@@ -113,6 +141,8 @@ def model_transport_failure_kind(error: Exception) -> str | None:
         return "rate_limit"
     if isinstance(status_code, int) and status_code >= 500:
         return "upstream_server"
+    if model_stream_error_reason(error) is not None:
+        return "upstream_transient"
     return None
 
 

@@ -579,13 +579,17 @@ def test_builtin_workflow_is_data_driven_and_references_registered_definitions()
     assert {item["agent_key"] for item in generation_agents} == {
         "test_generation_coordinator", "test_generation_reviewer",
     }
-    action_keys = {"read_source", "view_source_image", "commit_coverage_plan", "append_cases", "patch_cases",
+    action_keys = {"read_source", "view_source_image", "record_business_impact", "commit_coverage_plan", "append_cases", "patch_cases",
                    "inspect_cases", "report_issue", "request_review", "request_confirmation", "finish_generation"}
     assert {item["tool_key"] for item in generation_tools} == action_keys
     coordinator = agents["test_generation_coordinator"]["runtime_config"]
     assert set(coordinator["tool_keys"]) == action_keys | {"retrieve_context"}
+    assert coordinator["committed_result_fields"] == {
+        "retrieve_context": ["status", "query_ref"], "record_business_impact": [],
+    }
+    assert set(coordinator["committed_result_fields"]) <= set(coordinator["committed_action_tools"])
     assert coordinator["managed_agent_keys"] == ["test_generation_reviewer"]
-    assert coordinator["managed_agent_max_concurrency"] == 1
+    assert coordinator["managed_agent_max_concurrency"] == 2
     assert coordinator["stop_at_tool_keys"] == ["finish_generation"]
     assert coordinator["max_turns"] == 24
     for key in ("state_initializer", "state_observer", "managed_artifacts_provider", "output_postprocessor", "model_material_provider"):

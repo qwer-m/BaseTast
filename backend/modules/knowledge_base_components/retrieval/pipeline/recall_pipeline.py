@@ -53,6 +53,7 @@ def recall_chunks(
     related_top_k: int = 5,
     vector_store=None,
     document_repository=None,
+    downstream_question: str = "",
 ) -> dict:
     """
     执行检索治理层的多路召回。
@@ -72,6 +73,9 @@ def recall_chunks(
         all_queries = rewrite_query(question, max_queries=max(1, int(rewrite_count) + 1))
     else:
         all_queries = [str(question or "").strip()]
+
+    if enable_query_rewrite and rewrite_count > 0 and downstream_question and downstream_question != question:
+        all_queries = [question, downstream_question]
 
     if not all_queries:
         return {
@@ -178,16 +182,20 @@ def recall_chunks(
         merged_chunks.extend(lane_chunks)
 
     if mode in {"keyword", "hybrid", "bm25"}:
-        keyword_candidates = build_keyword_candidates(
-            query=original_query,
-            project_id=project_id,
-            db=db,
-            doc_repository=active_doc_repository,
-            query_source="original",
-            top_docs=max(4, base_top_k * 2),
-            per_doc_chunks=2,
-            doc_types=sanitized_doc_types,
-        )
+        documents = (active_doc_repository.list_for_keyword_recall(project_id=project_id, doc_types=sanitized_doc_types)
+                     if active_doc_repository is not None else [])
+        keyword_queries = [(original_query, "original")]
+        if downstream_question and downstream_question != original_query:
+            keyword_queries.append((downstream_question, "rewrite"))
+        keyword_candidates = []
+        for keyword_query, source in keyword_queries:
+            keyword_candidates.extend(build_keyword_candidates(
+                query=keyword_query,
+                documents=documents,
+                query_source=source,
+                top_docs=max(4, base_top_k * 2),
+                per_doc_chunks=2,
+            ))
         lane_counts["keyword_docs"] = len(keyword_candidates)
         lane_reason_sets["keyword_docs"].add("ok" if keyword_candidates else "no_hit")
         merged_chunks.extend(keyword_candidates)

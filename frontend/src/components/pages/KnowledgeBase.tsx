@@ -5,6 +5,7 @@ import { KnowledgeBaseContent } from '../knowledge-base/KnowledgeBaseContent';
 import { KnowledgeBasePaginationBar } from '../knowledge-base/KnowledgeBasePaginationBar';
 import { DeleteConfirmModal, ManageRelationModal } from '../knowledge-base/KnowledgeBaseModals';
 import { useKnowledgeBase } from '../knowledge-base/useKnowledgeBase';
+import { isMarkdownFilename, isRequirementDocType } from '../knowledge-base/types';
 import { emitFeedback } from '../../utils/feedback';
 
 type Props = {
@@ -80,6 +81,7 @@ export function KnowledgeBase({ projectId, onLog }: Props) {
       <DeleteConfirmModal
         show={kb.showDeleteModal}
         filename={kb.deleteTarget?.filename}
+        deletesRelatedRuns={isRequirementDocType(kb.deleteTarget?.doc_type)}
         onCancel={kb.closeDeleteModal}
         onConfirm={kb.handleDelete}
       />
@@ -90,6 +92,7 @@ export function KnowledgeBase({ projectId, onLog }: Props) {
         title={kb.previewDoc?.title || ''}
         content={kb.previewDoc?.content || ''}
         loading={kb.previewLoading}
+        plainText={isMarkdownFilename(kb.previewDoc?.title || '')}
       />
 
       <ManageRelationModal

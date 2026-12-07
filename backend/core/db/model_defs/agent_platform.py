@@ -1,4 +1,5 @@
-from sqlalchemy import Computed
+from sqlalchemy import Computed, select
+from sqlalchemy.orm import column_property
 
 from ._shared import (
     Base,
@@ -8,6 +9,7 @@ from ._shared import (
     ForeignKey,
     Integer,
     JSON,
+    LONGTEXT,
     String,
     Text,
     UniqueConstraint,
@@ -136,12 +138,69 @@ class AgentWorkflowDefinition(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class AgentGenerationDocument(Base):
+    """保存在生成工作台的需求，原件和页图独立于知识库资产。"""
+
+    __tablename__ = "agent_generation_documents"
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", "current_slot", name="uq_agent_generation_current_document"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    filename = Column(String(255), nullable=False)
+    content_hash = Column(String(64), nullable=False)
+    content = Column(LONGTEXT, nullable=False)
+    # 当前需求占用 1 号位，已移除但仍被任务使用的需求保留到引用释放。
+    current_slot = Column(Integer, nullable=True, default=1)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+    doc_type = "requirement"
+    parse_status = "success"
+
+
+class AgentGenerationNumber(Base):
+    """已完整交付的生成稿编号，按项目和冻结需求独立递增。"""
+
+    __tablename__ = "agent_scoped_generation_numbers"
+    __table_args__ = (
+        UniqueConstraint("project_id", "source_key", "number", name="uq_agent_generation_source_number"),
+    )
+
+    run_id = Column(Integer, ForeignKey("agent_runs.id", ondelete="CASCADE"), primary_key=True, autoincrement=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    source_key = Column(String(120), nullable=False)
+    number = Column(Integer, nullable=False)
+    evaluation_count = Column(Integer, nullable=False, default=0)
+
+
+class AgentEvaluationRound(Base):
+    """每份生成稿的评测轮次。"""
+
+    __tablename__ = "agent_evaluation_rounds"
+    __table_args__ = (
+        UniqueConstraint("source_run_id", "round", name="uq_agent_evaluation_source_round"),
+    )
+
+    run_id = Column(Integer, ForeignKey("agent_runs.id", ondelete="CASCADE"), primary_key=True, autoincrement=False)
+    source_run_id = Column(Integer, nullable=False)
+    round = Column(Integer, nullable=False)
+
+
 class AgentRun(Base):
     """工作流一次持久运行，是平台调度与恢复的事实来源。"""
 
     __tablename__ = "agent_runs"
 
     id = Column(Integer, primary_key=True, index=True)
+    generation_number = column_property(select(AgentGenerationNumber.number)
+        .where(AgentGenerationNumber.run_id == id).correlate_except(AgentGenerationNumber).scalar_subquery(),
+        deferred=True, group="run_numbers")
+    evaluation_round = column_property(select(AgentEvaluationRound.round)
+        .where(AgentEvaluationRound.run_id == id).correlate_except(AgentEvaluationRound).scalar_subquery(),
+        deferred=True, group="run_numbers")
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
     workflow_definition_id = Column(

@@ -1,9 +1,11 @@
 import { Button, Form } from 'react-bootstrap';
 import { FaCog, FaPlus, FaSignOutAlt } from 'react-icons/fa';
 import type { Project } from '../pages/ProjectManagement';
+import { PendingConfirmationCenter } from './PendingConfirmationCenter';
 import type { HealthResponse } from './model/types';
 
 type Props = {
+  userId?: number;
   projectId: number | null;
   projects: Project[];
   projectsLoading: boolean;
@@ -18,6 +20,7 @@ type Props = {
 };
 
 export function DashboardTopBar({
+  userId,
   projectId,
   projects,
   projectsLoading,
@@ -54,6 +57,7 @@ export function DashboardTopBar({
 
       <div className="d-flex gap-2 dashboard-topbar-right">
         <div className="d-flex gap-2 dashboard-action-cluster">
+          {userId !== undefined && <PendingConfirmationCenter key={userId} userId={userId} />}
           {onCreateProject && <Button aria-label="新建项目" variant="primary" size="sm" onClick={onCreateProject} className="btn-pro-primary d-flex align-items-center gap-2">
             <FaPlus /> <span className="d-none d-md-inline">新建项目</span>
           </Button>}

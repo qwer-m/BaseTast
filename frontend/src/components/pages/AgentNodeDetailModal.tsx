@@ -44,6 +44,8 @@ function instanceStatusVariant(value: unknown): string {
 function friendlyErrorMessage(value: string): string {
   const message = value.trim();
   if (!message) return '';
+  const budgetMessage = message.replace(/^AgentExecutionBudgetExceeded:\s*/, '');
+  if (budgetMessage.startsWith('共享执行预算')) return budgetMessage;
   if (/504|Gateway Time-out/i.test(message)) return '模型服务响应超时，当前子智能体未完成任务。请稍后重新开始生成。';
   if (/InternalServerError|<html/i.test(message)) return '模型服务执行失败，技术详情已收起，可在实时日志中查看。';
   if (/未返回可校验的最终结构化正文|invalid_final_output/i.test(message)) return '模型未返回完整结构化结果，可能是输出被截断；已保留技术详情供重试和追踪。';

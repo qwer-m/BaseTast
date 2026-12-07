@@ -7,6 +7,7 @@ type Props = {
   content: string;
   linkedDocs?: { id: number; filename: string; content: string }[];
   loading?: boolean;
+  plainText?: boolean;
 };
 
 const TRUSTED_PREVIEW_TAGS = ['div', 'table', 'tbody', 'thead', 'tr', 'td', 'th', 'h5'] as const;
@@ -64,8 +65,8 @@ function isTrustedPreviewHtml(content: string): boolean {
   });
 }
 
-export function PreviewModal({ show, onHide, title, content, linkedDocs, loading }: Props) {
-  const canRenderTrustedHtml = isTrustedPreviewHtml(content);
+export function PreviewModal({ show, onHide, title, content, linkedDocs, loading, plainText }: Props) {
+  const canRenderTrustedHtml = !plainText && isTrustedPreviewHtml(content);
 
   return (
     <Modal show={show} onHide={onHide} size="xl">

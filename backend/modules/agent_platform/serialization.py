@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import re
 from collections import Counter
 from typing import Any, Callable
 from .input_snapshots import restore_node_input
@@ -127,8 +128,49 @@ def serialize_workflow(value: Any) -> dict[str, Any]:
     }
 
 
+def node_error_message(node: Any, execution_contract: dict[str, Any] | None) -> str:
+    """历史准入错误只在投影值与冻结的用量及请求预留相互印证时还原。"""
+    message = node.error_message or ""
+    old_total = re.fullmatch(
+        r"AgentExecutionBudgetExceeded: 本轮父子 Agent 共享预算耗尽: total_tokens=(\d+)/(\d+)", message,
+    )
+    if not old_total or not execution_contract:
+        return message
+    projected, limit = map(int, old_total.groups())
+    try:
+        budget = node.sdk_state["error_diagnostic"]["budget_usage"]
+        limits, charged, reported = budget["limits"], budget["charged"], budget["reported_usage"]
+        settled = all(type(reported[k]) is int and type(charged[k]) is int and reported[k] >= 0 and reported[k] == charged[k]
+                      for k in ("input_tokens", "output_tokens", "total_tokens"))
+        used = charged["total_tokens"]
+        outputs = {agent["runtime_config"]["max_output_tokens"] for agent in execution_contract["agents"]}
+        inputs = {row["reserved_input_tokens"] for row in budget["input_estimator"].values()}
+        closed = budget["pending_requests"] == 0 and budget["interrupted_requests"] == 0
+        cap = limits["total_tokens"]
+    except (AttributeError, KeyError, TypeError):
+        return message
+    if (not settled or not closed or cap != limit or used < reported["input_tokens"] + reported["output_tokens"]
+            or not used <= limit < projected or len(outputs) != 1
+            or any(type(value) is not int or value <= 0 for value in outputs | inputs)):
+        return message
+
+    # 旧错误既可能是单次申请越限，也可能是累计预留越限；须用冻结契约和分词估计区分。
+    output_tokens = outputs.pop()
+    requested_total = projected - used
+    input_tokens = requested_total - output_tokens
+    if requested_total > limit or input_tokens not in inputs or projected - output_tokens in inputs:
+        return message
+    from .autonomous_budget import format_budget_excess
+
+    return format_budget_excess(
+        limits=limits, charged=charged, reported=reported,
+        requested={"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": requested_total},
+        exceeded=["total_tokens"],
+    )
+
+
 def serialize_node_run(
-    value: Any, *, load_node: Callable[[int], Any | None] | None = None,
+    value: Any, *, load_node: Callable[[int], Any | None] | None = None, execution_contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .checkpoint_storage import INPUT_MARKER
 
@@ -160,7 +202,7 @@ def serialize_node_run(
         "input_payload_is_reference": input_is_reference,
         "output_payload": value.output_payload or {},
         "sdk_state": sdk_state,
-        "error_message": value.error_message or "",
+        "error_message": node_error_message(value, execution_contract),
         "started_at": _serialize_utc_datetime(value.started_at),
         "finished_at": _serialize_utc_datetime(value.finished_at),
         "created_at": value.created_at,
@@ -179,14 +221,28 @@ def serialize_event(value: Any) -> dict[str, Any]:
     }
 
 
-def serialize_approval(value: Any) -> dict[str, Any]:
+def serialize_approval(value: Any, *, history=()) -> dict[str, Any]:
+    request = value.request_payload or {}
+    previous_answers = {}
+    if value.status == "pending" and request.get("kind") == "source_conflicts":
+        issue_ids = {item["id"] for item in request["items"]}
+        for earlier in history:
+            if (earlier.id >= value.id or earlier.run_id != value.run_id or earlier.node_run_id != value.node_run_id
+                    or earlier.status != "approved" or (earlier.request_payload or {}).get("kind") != "source_conflicts"):
+                continue
+            answers = (earlier.decision_payload or {}).get("conflict_answers", {})
+            for identity in issue_ids.intersection(answers):
+                previous = previous_answers.get(identity)
+                if previous is None or earlier.id > previous["approval_id"]:
+                    previous_answers[identity] = {"approval_id": earlier.id, "answer": answers[identity]}
     return {
         "id": value.id,
         "run_id": value.run_id,
         "node_run_id": value.node_run_id,
         "status": value.status,
-        "request_payload": value.request_payload or {},
+        "request_payload": request,
         "decision_payload": value.decision_payload or {},
+        "previous_answers": previous_answers,
         "requested_at": value.requested_at,
         "decided_at": value.decided_at,
     }
@@ -204,6 +260,8 @@ def _serialize_run_header(value: Any, *, run_context: dict[str, Any]) -> dict[st
     )
     return {
         "id": value.id,
+        "generation_number": getattr(value, "generation_number", None),
+        "evaluation_round": getattr(value, "evaluation_round", None),
         "run_attempt": display_attempt,
         "execution_attempt": max(1, run_attempt),
         "input_hash": run_context.get("input_hash"),
@@ -233,13 +291,22 @@ def serialize_run(
 ) -> dict[str, Any]:
     run_context = value.run_context or {}
     nodes_by_id = {item.id: item for item in (node_runs or [])}
+    nodes = [serialize_node_run(item, load_node=nodes_by_id.get, execution_contract=run_context.get("execution_contract"))
+             for item in (node_runs or [])]
+    message = value.error_message or ""
+    if message:
+        latest = max((node for node in nodes if node["node_key"] == value.current_node_key),
+                     key=lambda node: (node["attempt"], node["id"]), default=None)
+        if latest and nodes_by_id[latest["id"]].error_message == message:
+            message = latest["error_message"]
     return {
         **_serialize_run_header(value, run_context=dict(run_context)),
+        "error_message": message,
         "run_context": run_context,
         "output_payload": persisted_run_output(value),
         "test_generation_result": persisted_test_generation_result(value),
-        "nodes": [serialize_node_run(item, load_node=nodes_by_id.get) for item in (node_runs or [])],
-        "approvals": [serialize_approval(item) for item in (approvals or [])],
+        "nodes": nodes,
+        "approvals": [serialize_approval(item, history=approvals) for item in (approvals or [])],
     }
 
 

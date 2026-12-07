@@ -9,7 +9,7 @@ import {
   uploadKnowledgeDocument,
 } from "./knowledgeBaseApi";
 import type { KnowledgeDocumentDetailResponse, KnowledgeListResponse } from "./knowledgeBaseApi";
-import { normalizeDoc } from "./types";
+import { isMarkdownFilename, MARKDOWN_DOC_TYPE, normalizeDoc } from "./types";
 import type { Doc, DragTarget, LinkedDoc } from "./types";
 
 export type KnowledgeBaseToast = {
@@ -151,6 +151,10 @@ export function useKnowledgeBaseActions({
       setToastMsg({ type: "error", msg: "请先选择要上传的文件。" });
       return;
     }
+    if (docType === MARKDOWN_DOC_TYPE && !isMarkdownFilename(file.name)) {
+      setToastMsg({ type: "error", msg: "请选择 .md 文件上传。" });
+      return;
+    }
 
     setUploading(true);
     const uploadData = new FormData();
@@ -161,7 +165,12 @@ export function useKnowledgeBaseActions({
     try {
       const response = await uploadKnowledgeDocument(uploadData);
       if (!response.success) throw new Error("上传请求未成功入队");
-      setToastMsg({ type: "success", msg: `上传成功：${response.filename}` });
+      setToastMsg({
+        type: "success",
+        msg: response.requeued ? `已找到相同文件，正在重新解析：${response.filename}`
+          : response.duplicate ? `已存在相同文件，已复用：${response.filename}`
+          : `上传成功：${response.filename}`,
+      });
       setFile(null);
       previewCache.current.clear();
       fetchList(page);
@@ -184,7 +193,9 @@ export function useKnowledgeBaseActions({
       const response = await deleteKnowledgeDocument(deleteTarget.id);
       if (!response.success) throw new Error(response.error ?? "删除操作未成功");
       previewCache.current.delete(deleteTarget.id);
-      setToastMsg({ type: "success", msg: `已删除：${deleteTarget.filename}` });
+      const deletedRunCount = response.deleted_run_ids?.length ?? 0;
+      const runMessage = deletedRunCount > 0 ? `，并清除 ${deletedRunCount} 个关联 Run` : "";
+      setToastMsg({ type: "success", msg: `已删除 ${deleteTarget.filename}${runMessage}` });
       fetchList(page);
     } catch (error) {
       setToastMsg({ type: "error", msg: `删除失败：${formatError(error)}` });

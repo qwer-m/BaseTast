@@ -51,7 +51,9 @@ class ToolExecutionContext:
                             item_postprocessor: str | None = None,
                             candidate_validators: list[Callable | None] | None = None,
                             alternate_output_validators: list[dict[str, Callable] | None] | None = None,
-                            return_subtree_failures: bool = False) -> list[Any]:
+                            candidate_assemblers: list[Callable | None] | None = None,
+                            return_subtree_failures: bool = False,
+                            return_transport_failures: bool = False) -> list[Any]:
         """并发等待独立专家；状态验收、回执和数据库操作仍在同一事件循环串行完成。"""
         from .autonomous_budget import AgentExecutionBudgetExceeded, AgentSubtreeRequestBudgetExceeded
 
@@ -59,7 +61,8 @@ class ToolExecutionContext:
             raise ValueError("专业批次缺少调用入口或有效并发额度")
         validators = alternate_output_validators if alternate_output_validators is not None else [None] * len(inputs)
         candidates = candidate_validators if candidate_validators is not None else [None] * len(inputs)
-        if len(validators) != len(inputs) or len(candidates) != len(inputs):
+        assemblers = candidate_assemblers if candidate_assemblers is not None else [None] * len(inputs)
+        if any(len(items) != len(inputs) for items in (validators, candidates, assemblers)):
             raise ValueError("专业批次的验收契约必须与完整输入逐项对应")
         semaphore = asyncio.Semaphore(1 if self.stop_on_failure else self.agent_concurrency)
 
@@ -69,7 +72,7 @@ class ToolExecutionContext:
         budget_failure: AgentExecutionBudgetExceeded | None = None
         not_started_indexes: set[int] = set()
 
-        async def invoke(item, alternative, candidate, position):
+        async def invoke(item, alternative, candidate, assembler, position):
             nonlocal budget_failure
             async with semaphore:
                 # 全局预算已确定拒绝后，不再启动本批排队中的专业会话。
@@ -82,6 +85,7 @@ class ToolExecutionContext:
                         agent_key=agent_key, input_payload=item, item_postprocessor=item_postprocessor,
                         **({"alternate_output_validators": alternative} if alternative is not None else {}),
                         **({"validate_candidate": candidate} if candidate is not None else {}),
+                        **({"assemble_candidate": assembler} if assembler is not None else {}),
                     )
                 except AgentSubtreeRequestBudgetExceeded as error:
                     if self.stop_on_failure:
@@ -117,18 +121,19 @@ class ToolExecutionContext:
         outputs: list[Any] = [None] * len(inputs)
         try:
             async with asyncio.TaskGroup() as group:
-                for index, (item, alternative, candidate) in enumerate(
-                    zip(inputs, validators, candidates, strict=True)
+                for index, (item, alternative, candidate, assembler) in enumerate(
+                    zip(inputs, validators, candidates, assemblers, strict=True)
                 ):
                     async def collect(
                         position: int,
                         current: dict[str, Any],
                         alternate: dict[str, Callable] | None,
                         validator: Callable | None,
+                        assemble: Callable | None,
                     ) -> None:
-                        outputs[position] = await invoke(current, alternate, validator, position)
+                        outputs[position] = await invoke(current, alternate, validator, assemble, position)
 
-                    group.create_task(collect(index, item, alternative, candidate))
+                    group.create_task(collect(index, item, alternative, candidate, assembler))
         except BaseExceptionGroup as error_group:
             # 保持原有调用契约：单个子任务失败时向上游抛出原异常，
             # 不把结构化并发容器暴露给重试与诊断链。
@@ -148,9 +153,12 @@ class ToolExecutionContext:
         transport_failures = [
             index for index in failures if model_transport_failure_kind(outputs[index]) is not None
         ]
-        if budget_failure is not None or transport_failures or (failures and not return_subtree_failures):
+        unhandled = ([] if return_transport_failures else transport_failures) + (
+            [] if return_subtree_failures else [i for i in failures if i not in transport_failures]
+        )
+        if budget_failure is not None or unhandled:
             # 全局预算拒绝不能作为领域成功返回；仅在已准入兄弟完成后交回运行时。
-            error = budget_failure if budget_failure is not None else outputs[(transport_failures or failures)[0]]
+            error = budget_failure if budget_failure is not None else outputs[unhandled[0]]
             error.diagnostic = {
                 **dict(getattr(error, "diagnostic", None) or {}),
                 "batch_progress": {"total_count": len(inputs),

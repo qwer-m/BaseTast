@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 
 from core.cache_layer.chroma_client import chroma_client
 from core.db.model_defs import KnowledgeDocument
+from modules.agent_platform.run_deletion import delete_knowledge_document_runs
+from modules.agent_platform.sources import SourceSnapshot
 from modules.knowledge_base_components.document.document_index_service import (
     build_document_index_chunks,
     delete_document_indexes,
@@ -18,6 +20,7 @@ from modules.knowledge_base_components.document.document_summary_service import 
     ensure_document_summary,
 )
 from modules.knowledge_base_components.repositories.knowledge_document_repository import (
+    MARKDOWN_DOC_TYPE,
     KnowledgeDocumentRepository,
 )
 
@@ -26,6 +29,7 @@ INDEXABLE_DOC_TYPES = (
     "requirement",
     "product_requirement",
     "incomplete",
+    MARKDOWN_DOC_TYPE,
 )
 from modules.knowledge_base_components.document.document_asset_service import (
     delete_document_assets,
@@ -217,28 +221,30 @@ def update_document_impl(
     return doc
 
 
-def delete_document_impl(module, doc_id: int, db: Session):
-    """Delete a document and clean linked indexes."""
+def delete_document_impl(module, doc_id: int, db: Session, *, project_id: int, user_id: int) -> list[int] | None:
+    """在同一个事务中删除文档及关联运行。"""
     repo = KnowledgeDocumentRepository(db)
-    doc = repo.get_by_id(doc_id)
-    if not doc:
-        return False
+    repo.lock_project_upload(project_id=project_id)
+    doc = repo.get_by_id(doc_id, for_update=True)
+    if doc is None or doc.project_id != project_id:
+        return None
 
     doc_type = doc.doc_type
-    project_id = doc.project_id
-    deleted_doc_id = doc.id
+    run_ids = []
+    if doc_type in SourceSnapshot.DOCUMENT_TYPES:
+        run_ids = delete_knowledge_document_runs(db, project_id=project_id, user_id=user_id, document_id=doc_id)
 
     linked_docs = repo.list_linked_by_source(doc.id)
     for linked_doc in linked_docs:
         linked_doc.source_doc_id = None
 
-    delete_document_assets(int(deleted_doc_id))
     repo.delete(doc)
-    repo.commit()
+    db.flush()
+    delete_document_assets(doc_id)
 
     module.reindex_project_specific_ids(doc_type, project_id, db)
-    delete_document_indexes(deleted_doc_id, client=chroma_client)
-    return True
+    delete_document_indexes(doc_id, client=chroma_client)
+    return run_ids
 
 
 def move_document_impl(

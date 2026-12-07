@@ -51,6 +51,8 @@ class ContextQuery:
     project_id: int | None = None
     source_kinds: tuple[str, ...] = ()
     max_candidates: int = 8
+    upstream_change: str = ""
+    downstream_question: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "text", _clean_text(self.text, "查询文本"))
@@ -58,6 +60,10 @@ class ContextQuery:
         object.__setattr__(self, "project_id", _positive_identifier(self.project_id, "project_id"))
         if type(self.max_candidates) is not int or self.max_candidates < 1:
             raise ValueError("max_candidates 必须是正整数")
+        for name in ("upstream_change", "downstream_question"):
+            object.__setattr__(self, name, _clean_text(getattr(self, name), name, required=False))
+        if bool(self.upstream_change) != bool(self.downstream_question):
+            raise ValueError("依赖检索须同时指定上游变更和下游问题")
         normalized = tuple(dict.fromkeys(str(item or "").strip() for item in self.source_kinds))
         unknown = sorted(item for item in normalized if item not in _SOURCE_KINDS)
         if unknown:
@@ -75,6 +81,8 @@ class ContextQuery:
             "source_kinds": list(self.source_kinds),
             "max_candidates": self.max_candidates,
         }
+        if self.downstream_question:
+            payload.update(upstream_change=self.upstream_change, downstream_question=self.downstream_question)
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(encoded).hexdigest()
 

@@ -1,5 +1,6 @@
 import { api } from '../../utils/api.ts';
-import { readArray, readBoolean, readNullableNumber, readNullableString, readNumber, readObject, readString } from './jsonContract.ts';
+import { GENERATION_REQUIREMENT_KIND } from './types.ts';
+import { readArray, readBoolean, readNullableNumber, readNullableString, readNumber, readObject, readString, readStringArray } from './jsonContract.ts';
 import { parseExecutionDefinition } from './executionDefinition.ts';
 import { parseGenerationProjection } from './runPresentation.ts';
 import type {
@@ -14,8 +15,8 @@ import type {
   AgentTool,
   AgentWorkflow,
   GenerationReuseCandidate,
+  GenerationSourceReadiness,
   RequirementDocumentOption,
-  RequirementDocumentParseStatus,
   RequirementDocumentUpload,
   RunStatus,
 } from './types';
@@ -133,6 +134,15 @@ function parseAgentApproval(value: unknown, path: string): AgentApproval {
   if (status !== 'pending' && status !== 'approved' && status !== 'rejected') {
     throw new Error(`${path}.status 包含未知审批状态: ${status}`);
   }
+  const previous = readObject(object.previous_answers, `${path}.previous_answers`);
+  const previousAnswers = Object.fromEntries(Object.entries(previous).map(([id, value]) => {
+    const location = `${path}.previous_answers.${id}`;
+    const entry = readObject(value, location);
+    return [id, {
+      approval_id: readNumber(entry.approval_id, `${location}.approval_id`),
+      answer: readString(entry.answer, `${location}.answer`),
+    }];
+  }));
   return {
     id: readNumber(object.id, `${path}.id`),
     run_id: readNumber(object.run_id, `${path}.run_id`),
@@ -140,9 +150,31 @@ function parseAgentApproval(value: unknown, path: string): AgentApproval {
     status,
     request_payload: readObject(object.request_payload, `${path}.request_payload`),
     decision_payload: readObject(object.decision_payload, `${path}.decision_payload`),
+    previous_answers: previousAnswers,
     requested_at: readString(object.requested_at, `${path}.requested_at`),
     decided_at: readNullableString(object.decided_at, `${path}.decided_at`),
   };
+}
+
+export async function listPendingAgentConfirmations() {
+  const path = '待确认事项响应';
+  const response = readObject(await api.get<unknown>('/api/agents/approvals/pending'), path);
+  return readArray(response.items, `${path}.items`).map((value, index) => {
+    const itemPath = `${path}.items[${index}]`;
+    const item = readObject(value, itemPath);
+    const approval = parseAgentApproval(item.approval, `${itemPath}.approval`);
+    if (approval.status !== 'pending' || approval.request_payload.kind !== 'source_conflicts') {
+      throw new Error('待确认事项包含其他类型的审批记录');
+    }
+    const questions = readArray(approval.request_payload.items, `${itemPath}.approval.request_payload.items`);
+    return {
+      projectId: readNumber(item.project_id, `${itemPath}.project_id`),
+      projectName: readString(item.project_name, `${itemPath}.project_name`),
+      generationNumber: readNullableNumber(item.generation_number, `${itemPath}.generation_number`),
+      questionCount: questions.length,
+      approval,
+    };
+  });
 }
 
 function parseAgentRunEvent(value: unknown, path: string): AgentRunEvent {
@@ -163,6 +195,8 @@ function parseAgentRun(value: unknown, path: string): AgentRun {
   return {
     id: readNumber(object.id, `${path}.id`),
     run_attempt: readNumber(object.run_attempt, `${path}.run_attempt`),
+    generation_number: readNullableNumber(object.generation_number, `${path}.generation_number`),
+    evaluation_round: readNullableNumber(object.evaluation_round, `${path}.evaluation_round`),
     input_hash: readNullableString(object.input_hash, `${path}.input_hash`),
     logical_task_id: readNullableString(object.logical_task_id, `${path}.logical_task_id`),
     attempt_id: readNullableString(object.attempt_id, `${path}.attempt_id`),
@@ -242,6 +276,7 @@ function parseGenerationReuseCandidate(
   return {
     candidate: {
       run_id: readNumber(candidate.run_id, '生成结果复用检查响应.candidate.run_id'),
+      generation_number: readNumber(candidate.generation_number, '生成结果复用检查响应.candidate.generation_number'),
       source_filename: readString(
         candidate.source_filename,
         '生成结果复用检查响应.candidate.source_filename',
@@ -292,6 +327,35 @@ export const getAgentRunEvents = async (
 export const exportAgentRunTestCases = async (runId: number): Promise<Blob> =>
   api.getBlob(`/api/agents/runs/${runId}/test-cases.xlsx`);
 
+function parseRetrievalHit(value: unknown, path: string) {
+  const hit = readObject(value, path);
+  return {
+    ref: readNullableString(hit.ref, `${path}.ref`),
+    filename: readString(hit.filename, `${path}.filename`),
+    location: readNullableString(hit.location, `${path}.location`),
+    score: readNullableNumber(hit.score, `${path}.score`),
+    routes: readStringArray(hit.routes, `${path}.routes`),
+    matches: readArray(hit.matches, `${path}.matches`).map((item, index) => {
+      const field = `${path}.matches[${index}]`;
+      const match = readObject(item, field);
+      return { label: readString(match.label, `${field}.label`), terms: readStringArray(match.terms, `${field}.terms`) };
+    }),
+  };
+}
+
+export type RetrievalHit = ReturnType<typeof parseRetrievalHit>;
+
+export async function getAgentActionLog(runId: number, sequence: number) {
+  const path = 'Agent 行动日志响应';
+  const response = readObject(
+    await api.get<unknown>(`/api/agents/runs/${runId}/events/${sequence}/action-log`), path,
+  );
+  return {
+    lines: readStringArray(response.lines, `${path}.lines`),
+    hits: readArray(response.hits ?? [], `${path}.hits`).map((hit, i) => parseRetrievalHit(hit, `${path}.hits[${i}]`)),
+  };
+}
+
 export const getActiveAgentRun = async (
   projectId: number,
   workflowKey: string,
@@ -313,6 +377,24 @@ export const getAgentRuns = async (
   return parseRunListEnvelope(await api.get<unknown>(`/api/agents/runs?${params.toString()}`));
 };
 
+export const getGenerationSourceReadiness = async (
+  projectId: number,
+  requirementDocumentId: number,
+): Promise<GenerationSourceReadiness> => {
+  const path = '需求文档就绪检查';
+  const response = readObject(await api.get<unknown>(
+    `/api/agents/runs/source-readiness?project_id=${projectId}&requirement_doc_id=${requirementDocumentId}`
+      + `&requirement_source_kind=${GENERATION_REQUIREMENT_KIND}`,
+  ), path);
+  return {
+    ready: readBoolean(response.ready, `${path}.ready`),
+    error: readNullableString(response.error, `${path}.error`),
+    warnings: readArray(response.warnings, `${path}.warnings`).map((warning, index) =>
+      readString(warning, `${path}.warnings[${index}]`),
+    ),
+  };
+};
+
 export const getGenerationReuseCandidate = async (
   projectId: number,
   requirementDocumentId: number,
@@ -321,6 +403,7 @@ export const getGenerationReuseCandidate = async (
   parseGenerationReuseCandidate(await api.get<unknown>(
     `/api/agents/runs/reuse-candidate?project_id=${projectId}`
       + `&requirement_doc_id=${requirementDocumentId}`
+      + `&requirement_source_kind=${GENERATION_REQUIREMENT_KIND}`
       + `&workflow_key=${encodeURIComponent(workflowKey)}`,
   ));
 
@@ -388,81 +471,38 @@ export const decideAgentApproval = async (
   };
 };
 
-type RequirementDocumentPage = {
-  documents: RequirementDocumentOption[];
-  totalPages: number;
-};
-
-const parseRequirementDocumentPage = (value: unknown): RequirementDocumentPage => {
-  const response = readObject(value, '需求文档列表响应');
-  const pagination = readObject(response.pagination, '需求文档列表响应.pagination');
-  const documents = readArray(response.documents, '需求文档列表响应.documents').map((item, index) => {
-    const path = `需求文档列表响应.documents[${index}]`;
-    const document = readObject(item, path);
+export const listRequirementDocuments = async (projectId: number, history = false): Promise<RequirementDocumentOption[]> => {
+  const path = '工作台需求列表响应';
+  const root = readObject(await api.get<unknown>(`/api/agents/requirements?project_id=${projectId}&history=${history}`), path);
+  return readArray(root.documents, `${path}.documents`).map((item, index) => {
+    const label = `${path}.documents[${index}]`;
+    const document = readObject(item, label);
     return {
-      id: readNumber(document.id, `${path}.id`),
-      filename: readString(document.filename, `${path}.filename`),
-      doc_type: readString(document.doc_type, `${path}.doc_type`),
-      content_preview: readString(document.content_preview, `${path}.content_preview`),
-      linked_test_case_count: readArray(document.linked_test_cases, `${path}.linked_test_cases`).length,
-      parse_status: readString(document.parse_status, `${path}.parse_status`) as RequirementDocumentOption['parse_status'],
-      parse_error: readNullableString(document.parse_error, `${path}.parse_error`),
+      id: readNumber(document.id, `${label}.id`),
+      filename: readString(document.filename, `${label}.filename`),
+      doc_type: readString(document.doc_type, `${label}.doc_type`),
+      content_preview: readString(document.content_preview, `${label}.content_preview`),
+      linked_test_case_count: readNumber(document.linked_test_case_count, `${label}.linked_test_case_count`),
+      parse_status: readString(document.parse_status, `${label}.parse_status`) as RequirementDocumentOption['parse_status'],
+      parse_error: readNullableString(document.parse_error, `${label}.parse_error`),
     };
   });
-  return {
-    documents,
-    totalPages: readNumber(pagination.total_pages, '需求文档列表响应.pagination.total_pages'),
-  };
-};
-
-export const listRequirementDocuments = async (projectId: number): Promise<RequirementDocumentOption[]> => {
-  const pageSize = 200;
-  const firstPage = parseRequirementDocumentPage(await api.get<unknown>(
-    `/api/knowledge-list?project_id=${projectId}&doc_type=requirement&page=1&page_size=${pageSize}`,
-  ));
-  if (firstPage.totalPages <= 1) return firstPage.documents;
-  const remainingPages = await Promise.all(
-    Array.from({ length: firstPage.totalPages - 1 }, (_, index) => index + 2).map(async (page) =>
-      parseRequirementDocumentPage(await api.get<unknown>(
-        `/api/knowledge-list?project_id=${projectId}&doc_type=requirement&page=${page}&page_size=${pageSize}`,
-      )).documents,
-    ),
-  );
-  return [firstPage.documents, ...remainingPages].flat();
-};
-
-export const getRequirementDocumentParseStatus = async (
-  documentId: number,
-): Promise<RequirementDocumentParseStatus> => {
-  const response = readObject(
-    await api.get<unknown>(`/api/knowledge/${documentId}/parse-status`),
-    '需求文档解析状态响应',
-  );
-  return {
-    id: readNumber(response.id, '需求文档解析状态响应.id'),
-    parse_status: readString(
-      response.parse_status,
-      '需求文档解析状态响应.parse_status',
-    ) as RequirementDocumentOption['parse_status'],
-    parse_error: readNullableString(response.parse_error, '需求文档解析状态响应.parse_error'),
-  };
 };
 
 export const uploadRequirementDocument = async (
   projectId: number,
   file: File,
-  purpose: 'generation' | 'evaluation' = 'generation',
 ): Promise<RequirementDocumentUpload> => {
   const form = new FormData();
   form.append('file', file);
   form.append('project_id', String(projectId));
-  form.append('doc_type', 'requirement');
   const response = readObject(
-    await api.upload<unknown>(purpose === 'evaluation' ? '/api/evaluation/requirement' : '/api/upload-knowledge', form),
+    await api.upload<unknown>('/api/agents/requirements', form),
     '上传需求文档响应',
   );
   return {
     success: readBoolean(response.success, '上传需求文档响应.success'),
+    duplicate: response.duplicate === true,
     id: readNumber(response.id, '上传需求文档响应.id'),
     filename: readString(response.filename, '上传需求文档响应.filename'),
     parse_status: readString(
@@ -471,3 +511,6 @@ export const uploadRequirementDocument = async (
     ) as RequirementDocumentOption['parse_status'],
   };
 };
+
+export const removeRequirementDocument = (projectId: number, documentId: number) =>
+  api.delete<void>(`/api/agents/requirements/${documentId}?project_id=${projectId}`);

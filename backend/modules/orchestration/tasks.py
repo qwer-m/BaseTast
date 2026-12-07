@@ -248,7 +248,12 @@ def recover_expired_agent_runs_task(self, limit: int = 20):
         state="STARTED",
         meta={"status": "agent_run_recovery_running", "limit": limit},
     )
-    return recover_expired_agent_runs(limit=limit)
+    result = recover_expired_agent_runs(limit=limit)
+    from modules.agent_platform.generation_documents import cleanup_retired_generation_documents
+
+    with _session_local()() as db:
+        cleanup_retired_generation_documents(db, limit=limit)
+    return result
 
 
 @celery_app.task(bind=True, name=TaskName.CLEANUP_LOGS.value)

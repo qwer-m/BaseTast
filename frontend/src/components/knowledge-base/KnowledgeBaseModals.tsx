@@ -5,11 +5,12 @@ import type { Doc } from './types';
 type DeleteConfirmModalProps = {
   show: boolean;
   filename?: string;
+  deletesRelatedRuns: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 };
 
-export function DeleteConfirmModal({ show, filename, onCancel, onConfirm }: DeleteConfirmModalProps) {
+export function DeleteConfirmModal({ show, filename, deletesRelatedRuns, onCancel, onConfirm }: DeleteConfirmModalProps) {
   return (
     <Modal show={show} onHide={onCancel} centered>
       <Modal.Header closeButton className="bg-danger text-white">
@@ -23,6 +24,9 @@ export function DeleteConfirmModal({ show, filename, onCancel, onConfirm }: Dele
           <strong>{filename}</strong>
         </div>
         <p className="small text-muted mb-0">这也会解除其与所有测试用例的关联。</p>
+        {deletesRelatedRuns && (
+          <p className="small text-danger mt-2 mb-0">该需求的关联 Run、生成用例、评测和校对回执也会一并删除。</p>
+        )}
       </Modal.Body>
       <Modal.Footer>
         <Button variant="secondary" onClick={onCancel}>

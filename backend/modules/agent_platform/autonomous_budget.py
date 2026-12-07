@@ -19,6 +19,10 @@ from .token_counting import estimate_json_tokens, input_protocol_reservation, in
 
 
 _BUDGET_KEYS = ("attempted_requests", "input_tokens", "output_tokens", "total_tokens")
+_BUDGET_LABELS = {
+    "attempted_requests": "模型请求次数", "input_tokens": "输入 token",
+    "output_tokens": "输出 token", "total_tokens": "总 token",
+}
 
 
 class AgentExecutionBudgetExceeded(RuntimeError):
@@ -27,6 +31,31 @@ class AgentExecutionBudgetExceeded(RuntimeError):
 
 class AgentSubtreeRequestBudgetExceeded(AgentExecutionBudgetExceeded):
     """一次专业会话及其咨询子树耗尽请求数，全局共享额度可能仍有余额。"""
+
+
+def format_budget_excess(
+    *, limits: Mapping[str, int], charged: Mapping[str, int], reported: Mapping[str, int],
+    requested: Mapping[str, int] | None, exceeded: list[str] | tuple[str, ...],
+) -> str:
+    """分开展示真实回执、可用额度和本次准入申请；缺少用量回执的预留单列。"""
+    parts = ["共享执行预算不足，本次模型请求未发送" if requested is not None
+             else "共享执行预算已超限，当前账本没有新的预留申请"]
+    for key in exceeded:
+        occupied = charged[key]
+        # 请求次数以平台准入为准，Token 的已知消耗以服务商回执为准。
+        used = occupied if key == "attempted_requests" else reported[key]
+        if key == "total_tokens":
+            used = max(used, reported["input_tokens"] + reported["output_tokens"])
+        remaining = max(0, limits[key] - occupied)
+        amount = requested[key] if requested is not None else 0
+        row = (f"{_BUDGET_LABELS[key]}（上限 {limits[key]:,}）实际已用 {used:,}，"
+               f"剩余 {remaining:,}，本次申请 {amount:,}")
+        if requested is not None and key == "total_tokens" and {"input_tokens", "output_tokens"} <= requested.keys():
+            row += f"（预估输入 {requested['input_tokens']:,}，最高输出 {requested['output_tokens']:,}）"
+        if occupied > used:
+            row += f"。另有 {occupied - used:,} 的预算占用尚无完整用量回执，实际已用仅列已确认部分"
+        parts.append(row)
+    return "。".join(parts) + "。"
 
 
 def _json_value(value: Any) -> Any:
@@ -197,13 +226,13 @@ class AutonomousBudgetHooks(RunHooks[Any]):
         if self._on_change is not None:
             self._on_change(self.snapshot())
 
-    def _require_budget(self, projected: dict[str, int]) -> None:
-        exceeded = [
-            f"{key}={projected[key]}/{self._limits[key]}"
-            for key in _BUDGET_KEYS if projected[key] > self._limits[key]
-        ]
+    def _require_budget(self, projected: dict[str, int], requested: dict[str, int] | None = None) -> None:
+        exceeded = [key for key in _BUDGET_KEYS if projected[key] > self._limits[key]]
         if exceeded:
-            raise AgentExecutionBudgetExceeded("本轮父子 Agent 共享预算耗尽: " + ", ".join(exceeded))
+            raise AgentExecutionBudgetExceeded(format_budget_excess(
+                limits=self._limits, charged=self._charged, reported=self._reported,
+                requested=requested, exceeded=exceeded,
+            ))
 
     def _notify_capacity_changed(self) -> None:
         # 替换通知世代再唤醒，避免结算恰好发生在登记等待与 await 之间时丢通知。
@@ -223,14 +252,14 @@ class AutonomousBudgetHooks(RunHooks[Any]):
             with self._lock:
                 if context in self._pending:
                     raise RuntimeError("同一模型上下文存在尚未结算的请求")
-                self._require_budget(self._charged)
-                self._require_budget(reservation)
+                self._require_budget(self._charged, reservation)
                 projected = {name: self._charged[name] + reservation[name] for name in _BUDGET_KEYS}
                 if any(projected[name] > self._limits[name] for name in _BUDGET_KEYS):
-                    # 次数是累计消耗，结算不能补回；没有在途请求也没有容量可等待。
+                    # 单次超限、次数超限或无在途请求时，等待不会使这笔申请可用。
                     if (not self._pending
+                            or any(reservation[key] > self._limits[key] for key in _BUDGET_KEYS)
                             or projected["attempted_requests"] > self._limits["attempted_requests"]):
-                        self._require_budget(projected)
+                        self._require_budget(projected, reservation)
                     changed = self._capacity_changed
                 else:
                     self._charged = projected
@@ -368,7 +397,8 @@ class ScopedRequestBudgetHooks(RunHooks[Any]):
         async with self._start_lock:
             if self._attempted_requests >= self._limit:
                 raise AgentSubtreeRequestBudgetExceeded(
-                    f"专业会话及咨询子树请求预算耗尽: attempted_requests={self._attempted_requests}/{self._limit}"
+                    f"专业会话及咨询子树的模型请求次数不足（上限 {self._limit:,}），"
+                    f"实际已用 {self._attempted_requests:,}，剩余 0，本次申请 1。本次模型请求未发送。"
                 )
             # 父级准入先成功才记局部次数；局部拒绝也不能占用阶段额度。
             await self._parent.on_llm_start(

@@ -121,7 +121,7 @@ def test_current_specs_explain_issue_namespace_and_causal_case_scope_without_doc
     main = specs["test_generation_coordinator"]
     assert "review_requirements.current_issue_ids" in reviewer["instructions"]
     assert "scope_reason" in reviewer["instructions"]
-    assert "conditions" in reviewer["instructions"] and "exceptions" in reviewer["instructions"]
+    assert "辅助计划中的所有条件和例外" in reviewer["instructions"]
     assert "preconditions" in main["instructions"] and "实际参与的对象集合" in main["instructions"]
     assert not any(item["evidence_id"] in reviewer["instructions"] + main["instructions"]
                    for item in real["state"]["evidence_catalog"]["items"])

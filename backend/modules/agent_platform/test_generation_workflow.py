@@ -4,9 +4,10 @@
 def register_test_generation_tools(registry):
     from . import test_generation_agent as generation
 
-    for name in ("read_source", "view_source_image", "commit_coverage_plan", "append_cases", "patch_cases",
+    for name in ("read_source", "view_source_image", "record_business_impact", "commit_coverage_plan", "append_cases", "patch_cases",
                  "inspect_cases", "report_issue", "request_review", "request_confirmation", "finish_generation"):
         registry.register(f"testing.generation.{name}", getattr(generation, name), state_only=True)
-    for name in ("initialize_generation_state", "observe_generation_state", "validate_generation_resolution",
+    for name in ("initialize_generation_state", "initialize_generation_with_impact", "initialize_generation_with_dependencies",
+                 "initialize_generation_with_evidence_catalog", "observe_generation_state", "validate_generation_resolution",
                  "managed_generation_artifacts", "generation_model_material"):
         registry.register(f"testing.{name}", getattr(generation, name))

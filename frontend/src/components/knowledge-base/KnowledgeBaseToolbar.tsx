@@ -1,5 +1,10 @@
-﻿import { Button, Card, Col, Form, InputGroup, Row, Spinner } from 'react-bootstrap';
+﻿import { Button, Card, Form, Spinner } from 'react-bootstrap';
 import { FaSearch, FaWifi } from 'react-icons/fa';
+import { docTypeMap, MARKDOWN_DOC_TYPE, uploadableDocTypes } from './types';
+
+const docTypeOption = (value: string) => (
+  <option key={value} value={value}>{docTypeMap[value]}</option>
+);
 
 type KnowledgeBaseToolbarProps = {
   isOnline: boolean;
@@ -39,109 +44,89 @@ export function KnowledgeBaseToolbar({
   onSearch,
 }: KnowledgeBaseToolbarProps) {
   return (
-    <Card className="border-0 shadow-sm search-card knowledge-toolbar-card panel-card">
-      <Card.Body className="p-3">
-        <Row className="g-3 align-items-center">
-          <Col md={3}>
-            <InputGroup size="sm">
-              <Form.Control
-                type="file"
-                className="text-center"
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => onFileChange(e.target.files?.[0] ?? null)}
-                disabled={!isOnline}
-              />
-            </InputGroup>
-          </Col>
-
-          <Col md={2}>
+    <Card className="search-card knowledge-toolbar-card panel-card">
+      <Card.Body className="knowledge-toolbar-layout">
+        <div role="group" aria-labelledby="knowledge-upload-title">
+          <h2 id="knowledge-upload-title" className="knowledge-toolbar-title">上传文档</h2>
+          <div className="knowledge-toolbar-upload-controls">
+            <Form.Control
+              type="file"
+              size="sm"
+              aria-label="选择上传文件"
+              accept={docType === MARKDOWN_DOC_TYPE ? '.md' : undefined}
+              onChange={(event: React.ChangeEvent<HTMLInputElement>) => onFileChange(event.target.files?.[0] ?? null)}
+              disabled={!isOnline}
+            />
             <Form.Select
               size="sm"
-              className="text-center"
+              aria-label="上传文档类别"
               value={docType}
-              onChange={(e) => setDocType(e.target.value)}
+              onChange={(event) => setDocType(event.target.value)}
               disabled={!isOnline}
             >
-              <option value="requirement">需求文档</option>
-              <option value="test_case">测试用例</option>
-              <option value="prototype">原型图</option>
-              <option value="product_requirement">产品需求</option>
-              <option value="incomplete">残缺文档</option>
+              {uploadableDocTypes.map(docTypeOption)}
             </Form.Select>
-          </Col>
-
-          <Col md={1} className="d-flex align-items-end justify-content-center">
             <Button
               variant="primary"
               size="sm"
-              className="px-4 d-flex align-items-center justify-content-center knowledge-upload-btn"
+              aria-busy={uploading}
               onClick={onUpload}
               disabled={uploading || !projectId || !isOnline}
             >
-              {uploading ? <Spinner size="sm" animation="border" /> : '上传'}
+              {uploading && <Spinner size="sm" animation="border" className="me-2" aria-hidden="true" />}
+              {uploading ? '上传中' : '上传'}
             </Button>
-          </Col>
+          </div>
+        </div>
 
-          <Col className="border-start ps-4">
-            <Row className="g-2">
-              <Col md={4}>
-                <InputGroup size="sm">
-                  <InputGroup.Text className="bg-transparent border-0 ps-2 pe-1 shadow-none">
-                    <FaSearch />
-                  </InputGroup.Text>
-                  <Form.Control
-                    className="text-center"
-                    placeholder="搜索文件名..."
-                    value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
-                  />
-                </InputGroup>
-              </Col>
-
-              <Col md={3} className="d-flex align-items-end">
-                <Form.Select
+        <div className="knowledge-toolbar-filter" role="group" aria-labelledby="knowledge-filter-title">
+          <h2 id="knowledge-filter-title" className="knowledge-toolbar-title">筛选文档</h2>
+          <div className="knowledge-toolbar-filter-controls">
+            <div className="knowledge-toolbar-search">
+              <FaSearch aria-hidden="true" />
+              <Form.Control
+                size="sm"
+                aria-label="搜索文件名"
+                placeholder="搜索文件名"
+                value={searchTerm}
+                onChange={(event) => setSearchTerm(event.target.value)}
+              />
+            </div>
+            <Form.Select
+              size="sm"
+              aria-label="文档类型过滤"
+              value={filterDocType}
+              onChange={(event) => setFilterDocType(event.target.value)}
+            >
+              <option value="">全部类别</option>
+              {Object.keys(docTypeMap).map(docTypeOption)}
+            </Form.Select>
+            <div className="knowledge-toolbar-dates" role="group" aria-label="上传日期范围">
+              <label>
+                <span className="knowledge-toolbar-date-label">开始日期</span>
+                <Form.Control
                   size="sm"
-                  value={filterDocType}
-                  onChange={(e) => setFilterDocType(e.target.value)}
-                  aria-label="文档类型过滤"
-                  className={`text-center knowledge-filter-select ${filterDocType ? '' : 'text-muted'}`}
-                >
-                  <option value="">全部类别</option>
-                  <option value="requirement">需求文档</option>
-                  <option value="test_case">测试用例</option>
-                  <option value="prototype">原型图</option>
-                  <option value="product_requirement">产品需求</option>
-                  <option value="incomplete">残缺文档</option>
-                </Form.Select>
-              </Col>
-
-              <Col md={3}>
-                <InputGroup size="sm">
-                  <Form.Control
-                    className="text-center"
-                    type="date"
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    aria-label="开始日期"
-                  />
-                  <InputGroup.Text className="px-1 border-0 bg-transparent rounded-0">-</InputGroup.Text>
-                  <Form.Control
-                    className="text-center"
-                    type="date"
-                    value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                    aria-label="结束日期"
-                  />
-                </InputGroup>
-              </Col>
-
-              <Col md={2} className="d-flex align-items-end justify-content-center">
-                <Button variant="secondary" size="sm" className="px-4 d-flex align-items-center justify-content-center" onClick={onSearch}>
-                  查询
-                </Button>
-              </Col>
-            </Row>
-          </Col>
-        </Row>
+                  type="date"
+                  aria-label="开始日期"
+                  value={startDate}
+                  onChange={(event) => setStartDate(event.target.value)}
+                />
+              </label>
+              <span className="knowledge-toolbar-date-separator" aria-hidden="true">至</span>
+              <label>
+                <span className="knowledge-toolbar-date-label">结束日期</span>
+                <Form.Control
+                  size="sm"
+                  type="date"
+                  aria-label="结束日期"
+                  value={endDate}
+                  onChange={(event) => setEndDate(event.target.value)}
+                />
+              </label>
+            </div>
+            <Button variant="outline-secondary" size="sm" onClick={onSearch}>查询</Button>
+          </div>
+        </div>
       </Card.Body>
     </Card>
   );

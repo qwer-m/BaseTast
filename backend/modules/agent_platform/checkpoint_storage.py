@@ -331,12 +331,15 @@ def receipt_records(db: Session, node: AgentNodeRun, checkpoint: dict[str, Any],
     return result
 
 
-def call_records(db: Session, node: AgentNodeRun, checkpoint: dict[str, Any], *, call_key=None) -> dict[str, dict[str, Any]]:
+def call_records(db: Session, node: AgentNodeRun, checkpoint: dict[str, Any], *, call_key=None,
+                 parent_tool_call_id=None) -> dict[str, dict[str, Any]]:
     result = {}
     for branch_id, _, cursor in journal_chain(db, node, checkpoint):
         query = select(AgentValidatedCallRecord).where(AgentValidatedCallRecord.branch_id == branch_id, AgentValidatedCallRecord.id <= cursor)
         if call_key is not None:
             query = query.where(AgentValidatedCallRecord.call_key == call_key)
+        if parent_tool_call_id is not None:
+            query = query.where(AgentValidatedCallRecord.parent_tool_call_id == parent_tool_call_id)
         for row in db.execute(query.order_by(AgentValidatedCallRecord.id)).scalars():
             if row.call_key in result and result[row.call_key] != row.record:
                 raise CheckpointStorageError("同一专业调用身份出现不同的不可变结果")

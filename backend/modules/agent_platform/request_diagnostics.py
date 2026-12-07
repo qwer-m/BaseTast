@@ -13,10 +13,12 @@ from typing import Any
 
 from agents import RunHooks
 from agents.exceptions import MaxTurnsExceeded, UserError
+from httpx import TransportError
 from openai import APIError
 from core.ai.usage import normalized_usage
 from .lifecycle import RunLeaseLost, require_model_request_claim
 from .output_repair import OutputValidationError
+from .retry_policy import model_stream_error_reason, model_transport_failure_kind
 
 from .autonomous_budget import (
     AgentExecutionBudgetExceeded, AgentSubtreeRequestBudgetExceeded, model_request_context_bytes,
@@ -56,6 +58,14 @@ def safe_exception_evidence(error: BaseException) -> list[dict[str, Any]]:
         status = getattr(current, "status_code", None)
         if isinstance(status, int):
             item["http_status"] = status
+        stream_reason = model_stream_error_reason(current)
+        if stream_reason is not None:
+            item["stream_error_reason"] = stream_reason
+        if isinstance(current, APIError) and getattr(current, "model_stream_error_frame", False):
+            # 只留下可关联重复故障的摘要，异常正文仍不入库。
+            item["stream_message_sha256"] = hashlib.sha256(str(current.message).encode("utf-8")).hexdigest()
+        if isinstance(current, TransportError) and (kind := model_transport_failure_kind(current)):
+            item["transport_failure_kind"] = kind
         request_id = getattr(current, "request_id", None)
         if isinstance(request_id, str):
             item["request_id"] = request_id[:256]
@@ -87,7 +97,8 @@ def unwrap_sdk_execution_error(error: Exception, *, local_max_turns: int | None 
         error = next((item for item in exception_chain(error)[1:]
                       if isinstance(item, (APIError, TimeoutError, ConnectionError,
                                            AgentExecutionBudgetExceeded, RunLeaseLost, MaxTurnsExceeded,
-                                           OutputValidationError))), error)
+                                           OutputValidationError))
+                      or isinstance(item, TransportError) and model_transport_failure_kind(item)), error)
     if local_max_turns is not None and isinstance(error, MaxTurnsExceeded):
         # SDK 先于请求钩子耗尽轮次时，仍属于同一专业会话的局部额度边界。
         return AgentSubtreeRequestBudgetExceeded(
@@ -97,26 +108,35 @@ def unwrap_sdk_execution_error(error: Exception, *, local_max_turns: int | None 
 
 
 def safe_transport_message(error: BaseException) -> str | None:
-    """网络异常只保存类型和状态；保留业务异常原文供修复反馈使用。"""
+    """网络异常只保存类型、状态和已识别类别；保留业务异常用于修复反馈。"""
     transport = next((item for item in exception_chain(error)
-                      if isinstance(item, (APIError, TimeoutError, ConnectionError))), None)
+                      if isinstance(item, (APIError, TimeoutError, ConnectionError, TransportError))), None)
     if transport is None:
         return None
     status = getattr(transport, "status_code", None)
     if status == 402:
         return "模型服务账户余额或支付额度不足（HTTP 402），已停止调用；请核对供应商账单"
+    reason = model_stream_error_reason(transport)
+    if reason == "upstream_overloaded":
+        return "模型服务暂时过载，响应流未完成；具体请求边界见结构化诊断"
+    if reason == "upstream_stream_interrupted":
+        return "模型响应流中断，响应未完成；具体请求边界见结构化诊断"
+    if isinstance(transport, TransportError) and model_transport_failure_kind(transport) == "connection":
+        return f"模型响应连接中断（{type(transport).__name__}）；具体请求边界见结构化诊断"
     suffix = f"，HTTP {status}" if isinstance(status, int) else ""
     return f"模型服务调用失败：{type(transport).__name__}{suffix}；具体请求边界见结构化诊断"
 
 
 class ModelRequestDiagnostics:
-    """父子 Agent 共享本次执行全部轻量请求边界；不保存输入输出正文。"""
+    """父子 Agent 共享请求边界及模型明确提交的公开决策摘要。"""
 
     def __init__(self, *, journal: Any = None,
                  on_event: Callable[[str, dict[str, Any]], None] | None = None) -> None:
         self._journal = journal
         self._on_event = on_event
         self._metadata: dict[int, dict[str, Any]] = {}
+        self._tool_catalogs: dict[int, Callable[[], list[str]]] = {}
+        self._decision_captures: dict[int, Callable] = {}
         self._active: dict[Any, tuple[dict[str, Any], float]] = {}
         self._records: list[dict[str, Any]] = []
         self._sequence = 0
@@ -125,8 +145,14 @@ class ModelRequestDiagnostics:
     def requests(self) -> list[dict[str, Any]]:
         return deepcopy(self._records)
 
-    def register_agent(self, agent: Any, metadata: dict[str, Any]) -> None:
+    def register_agent(self, agent: Any, metadata: dict[str, Any],
+                       *, tool_catalog: Callable[[], list[str]] | None = None,
+                       decision_capture: Callable | None = None) -> None:
         self._metadata.setdefault(id(agent), {}).update(deepcopy(metadata))
+        if tool_catalog is not None:
+            self._tool_catalogs[id(agent)] = tool_catalog
+        if decision_capture is not None:
+            self._decision_captures[id(agent)] = decision_capture
 
     def _emit(self, event: str, item: dict[str, Any]) -> None:
         if self._on_event is not None:
@@ -177,9 +203,13 @@ class ModelRequestDiagnostics:
                 "reasoning_effort": reasoning_effort if reasoning_effort in ("none", "low", "medium", "high", "xhigh", "max") else None,
             },
         }
+        if catalog := self._tool_catalogs.get(id(agent)):
+            item["available_tools"] = catalog()
+        if id(agent) in self._decision_captures:
+            item["decision_summary_requested"] = True
         self._record_started(context, item)
 
-    def finish(self, context: Any, response: Any) -> None:
+    def finish(self, context: Any, response: Any, *, agent: Any = None) -> None:
         pending = self._active.pop(context, None)
         if pending is None:
             return
@@ -191,12 +221,15 @@ class ModelRequestDiagnostics:
             "elapsed_seconds": round(perf_counter() - started, 3),
             "sdk_response_output_bytes": len(output.encode("utf-8")),
             "sdk_response_reasoning_item_count": sum(value.type == "reasoning" for value in response.output),
+            "selected_tools": [value.name for value in response.output if value.type == "function_call"],
             "usage_reported": usage_reported,
             "usage": None if not usage_reported else {key: int(getattr(response.usage, key, 0) or 0) for key in (
                 "requests", "input_tokens", "output_tokens", "total_tokens",
             )},
             "token_usage": normalized_usage(getattr(response, "provider_usage", response.usage) if usage_reported else None),
         })
+        if capture := self._decision_captures.get(id(agent)):
+            item["public_decisions"] = capture(response.output, available_tools=item.get("available_tools") or [])
         self._emit("request_finished", item)
 
     def record_failure(self, error: BaseException, *, execution_context: Any = None) -> None:
@@ -246,4 +279,4 @@ class ObservedRunHooks(RunHooks):
             if self.budget_hooks is not None:
                 await self.budget_hooks.on_llm_end(context, agent, response)
         finally:
-            self.diagnostics.finish(context, response)
+            self.diagnostics.finish(context, response, agent=agent)

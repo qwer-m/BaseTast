@@ -7,23 +7,31 @@ import gzip
 import json
 from pathlib import Path
 
+from agents.tool_context import ToolContext
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from core.db import db_utc_now
-from core.db.model_defs import AgentApproval, AgentNodeRun, AgentRun, AgentRunEvent
+from core.db.model_defs import AgentApproval, AgentDefinition, AgentNodeRun, AgentRun, AgentRunEvent
 from modules.agent_platform import checkpoint_storage as storage, test_generation_agent as generation
 from modules.agent_platform.action_journal import action_state_hash
+from modules.agent_platform.autonomous_tools import AutonomousToolLoop
+from modules.agent_platform.generation_evidence import quote_presentation
 from modules.agent_platform.lifecycle import new_claim_token
 from modules.agent_platform.output_repair import OutputValidationError
 from modules.agent_platform.registry import ToolExecutionContext
 from modules.agent_platform.run_repository import AgentRunRepository
 from modules.agent_platform.runtime import _revalidate_program_checkpoint
+from modules.agent_platform.sdk_adapter import AgentOutputContract, _output_submission_tool, _revalidate_managed_agent_call
 from modules.agent_platform.service import _restore_checkpoint_node
 from modules.agent_platform.sources import SourceSnapshot
 from modules.agent_platform.test_generation_schemas import REVIEW_SCHEMA
-from modules.agent_platform.generation_review_witnesses import witness_batches, witness_gaps, witness_review_input
+from modules.agent_platform.generation_review_witnesses import (
+    WitnessSubmission, apply_witness_gaps, expand_verified_branches, reuse_verified_witnesses,
+    verified_branch_references, witness_batches, witness_claim_subset, witness_gaps, witness_model_input, witness_receipt,
+    witness_review_input,
+)
 from jsonschema import validate
 
 
@@ -129,18 +137,24 @@ def test_actual_steps_replay_blocks_false_approval_and_keeps_supported_witnesses
     run = repo.db.get(AgentRun, recorded["run"]["id"])
     ctx = ToolExecutionContext(db=repo.db, user_id=run.user_id, project_id=run.project_id,
         run_id=run.id, node_key="agent_network", run_input=run.input_payload,
-        action_state=state, action_input=run.input_payload)
+        action_state=state, action_input=run.input_payload, stop_on_failure=True)
     payload = generation._review_input(state)
     assert generation._validate_review(state, payload, raw)["verdict"] == "approved"
     with pytest.raises(OutputValidationError, match="witness_checks"):
         generation._apply_review(ctx, payload, raw)
     replay = recorded["witness_replay"]
     request = witness_review_input(payload, raw)
-    batch = next(batch for batch in witness_batches(request) if action_state_hash(batch) == replay["request_sha256"])
     receipt = replay["response"]
+    recorded_keys = {row["claim_id"] for row in receipt["witness_checks"]}
+    batch = witness_claim_subset(request, [key for key in request["claims"] if key in recorded_keys])
+    assert action_state_hash(batch) == replay["request_sha256"]
     gaps = witness_gaps(batch, receipt)
     assert any("课文重读" in reason for reason in gaps["EV-0012/11"])
     assert "EV-0012/1" not in gaps
+    with_gap = apply_witness_gaps(raw, gaps)
+    rejected = generation._validate_review(state, payload, with_gap)
+    assert rejected["verdict"] == "changes_requested"
+    assert generation._review_witness_request(payload, with_gap, rejected)["claims"]
     decision = generation._apply_review(ctx, payload, raw, witness_receipt=receipt)
     assert decision["verdict"] == "changes_requested"
     assert any(issue["kind"] == "coverage_gap" and "课文重读" in issue["reason"]
@@ -153,6 +167,46 @@ def test_actual_steps_replay_blocks_false_approval_and_keeps_supported_witnesses
         witness_gaps(batch, partial, stop_on_gap=True)
     positives = {row["claim_id"]: batch["claims"][row["claim_id"]] for row in positive_rows}
     assert not witness_gaps({**batch, "claims": positives}, partial)
+    verified = ctx.action_state["review"]["verified_witnesses"]
+    remaining, reused = reuse_verified_witnesses(batch, verified)
+    assert reused == positive_rows
+    assert set(remaining["claims"]) == set(batch["claims"]) - set(positives)
+
+    # 分支重排后重新绑定身份，来源或步骤发生实际变化时旧回执仍应重新核对。
+    row = positive_rows[0]
+    old_key, other_key = row["claim_id"], next(iter(gaps))
+    ref_payload = generation._review_input(ctx.action_state)
+    previous = ctx.action_state["review"]
+    references, cache = verified_branch_references(ref_payload, previous)
+    assert old_key in references and other_key not in references and len(cache) == len(verified)
+    wire = deepcopy(raw)
+    source_id, index = old_key.split("/")
+    source = next(item for item in wire["source_checks"] if item["evidence_id"] == source_id)
+    source["branches"][int(index) - 1] = {"verified_branch_id": old_key}
+    validate(wire, REVIEW_SCHEMA)
+    assert expand_verified_branches(wire, references) == raw
+    source["branches"][int(index) - 1] = {"verified_branch_id": other_key}
+    with pytest.raises(OutputValidationError, match="可复用的见证"):
+        expand_verified_branches(wire, references)
+    modified = deepcopy(ref_payload)
+    case = next(case for case in modified["cases"] if case["case_id"] == row["verified"][0]["case_id"])
+    case["version"] += 1
+    assert old_key not in verified_branch_references(modified, previous)[0]
+
+    same_claim = {**batch, "claims": {other_key: positives[old_key]}}
+    remaining, reused = reuse_verified_witnesses(same_claim, verified)
+    assert not remaining["claims"] and reused == [{**row, "claim_id": other_key}]
+    revised = deepcopy(same_claim)
+    checked_case = row["verified"][0]["case_id"]
+    other_steps = next(case["steps"] for key, case in request["cases"].items()
+                       if key != checked_case and case["steps"] != revised["cases"][checked_case]["steps"])
+    revised["cases"][checked_case]["steps"] = other_steps
+    assert reuse_verified_witnesses(revised, verified) == (revised, [])
+    different_text = deepcopy(same_claim)
+    cited = next(item for item in different_text["sources"]
+                 if item["evidence_id"] == positives[old_key]["source_ids"][0])
+    cited["text"] = next(item["text"] for item in request["sources"] if item.get("text") != cited["text"] and item.get("text"))
+    assert reuse_verified_witnesses(different_text, verified) == (different_text, [])
     damaged = deepcopy(receipt)
     anchor = next(row["verified"][0] for row in damaged["witness_checks"] if row["verified"])
     anchor["action_step"] = len(batch["cases"][anchor["case_id"]]["steps"]) + 1
@@ -176,14 +230,61 @@ def test_other_document_actual_review_passes_through_append_review_finish_and_re
         db.add(run)
         db.flush()
         receipts = list(data["receipts"])
+        applied_witness = None
+        recorded_batch = None
 
-        async def read_recorded_review(*, agent_key, input_payload, validate_candidate):
+        async def read_recorded_review(*, agent_key, input_payload, validate_candidate=None, assemble_candidate=None):
+            nonlocal applied_witness, recorded_batch
             assert agent_key == "test_generation_reviewer"
             receipt = receipts.pop(0)
-            assert receipt["input_hash"] == action_state_hash(input_payload)
-            validate(receipt["response"], REVIEW_SCHEMA)
-            validate_candidate(receipt["response"])
-            return deepcopy(receipt["response"])
+            recorded = deepcopy(receipt["response"])
+            if assemble_candidate is None:
+                assert receipt["input_hash"] == action_state_hash(input_payload)
+                validate(recorded, REVIEW_SCHEMA)
+                validate_candidate(recorded)
+                (recorded_batch,) = witness_batches(witness_review_input(input_payload, recorded))
+                return recorded
+
+            # 先核对原始请求指纹，再用同一录制答复的真实出处转换新版片段编号。
+            assert receipt["input_hash"] == action_state_hash(recorded_batch)
+            assert input_payload == witness_model_input(recorded_batch)
+            submitted = deepcopy(recorded)
+            for row in submitted["witness_checks"]:
+                sources = input_payload["claims"][row["claim_id"]]["source_ids"]
+                for record in row["verified"]:
+                    record["behavior"] = record["source_quote"]
+                for item in [*row["verified"], *row["gaps"]]:
+                    original = quote_presentation(item.pop("source_quote"))
+                    item["source_fragment_id"] = next(key for key, fragment in input_payload["source_fragments"].items()
+                        if fragment["evidence_id"] in sources and original in quote_presentation(fragment["text"]))
+            validate(submitted, REVIEW_SCHEMA)
+            definition = AgentDefinition(output_schema=REVIEW_SCHEMA)
+            contract = AgentOutputContract(input_payload, candidate_assembler=assemble_candidate)
+            loop = AutonomousToolLoop(terminal_tool_names={"submit_result"},
+                validate_submission=lambda output: contract.validate(definition, ctx, output),
+                recoverable_errors=(OutputValidationError,), max_tool_calls=3, assemble_submission=assemble_candidate)
+            tool = loop.wrap_tool(_output_submission_tool(definition, ctx, defer_schema_validation=True), allow_feedback=True)
+
+            async def submit(candidate, call_id):
+                arguments = json.dumps(candidate, ensure_ascii=False)
+                invocation = ToolContext(context=ctx, tool_name=tool.name, tool_call_id=call_id, tool_arguments=arguments)
+                return json.loads(await tool.on_invoke_tool(invocation, arguments))
+
+            # 保留首行真实旧协议输入，验证单行结构错误不会拒收其他已绑定的真实分支。
+            first, *rest = submitted["witness_checks"]
+            feedback = await submit({"witness_checks": [recorded["witness_checks"][0], *rest]}, "recorded-1")
+            assert feedback["status"] == "rejected"
+            assert feedback["feedback"]["details"]["remaining_claim_ids"] == [first["claim_id"]]
+            assert feedback["feedback"]["details"]["already_accepted_claim_ids"] == [r["claim_id"] for r in rest]
+            await submit({"witness_checks": [first]}, "recorded-2")
+            accepted = loop.require_submission()
+            assert accepted.raw_output == accepted.normalized_output == submitted
+            renewed_contract = AgentOutputContract(input_payload,
+                candidate_assembler=WitnessSubmission(input_payload).assemble)
+            replayed = _revalidate_managed_agent_call(saved={"raw_output": accepted.raw_output, "output": submitted},
+                contract=renewed_contract, definition=definition, context=ctx)
+            applied_witness = witness_receipt(input_payload, replayed)
+            return replayed
 
         ctx = ToolExecutionContext(db=db, user_id=run.user_id, project_id=run.project_id, run_id=run.id,
             node_key="agent_network", run_input=args, invoke_agent=read_recorded_review)
@@ -196,5 +297,5 @@ def test_other_document_actual_review_passes_through_append_review_finish_and_re
         assert generation.validate_generation_resolution(ctx, {"input_payload": args, "output": output}) == output
         delivered = ctx.artifacts["test_generation"]
         assert delivered["test_cases"][0]["steps"] == data["case"]["steps"]
-        assert delivered["final_review"]["witness_checks_sha256"] == action_state_hash(data["receipts"][1]["response"])
+        assert delivered["final_review"]["witness_checks_sha256"] == action_state_hash(applied_witness)
     engine.dispose()

@@ -13,7 +13,7 @@ from sqlalchemy.orm import load_only
 from core.db import db_utc_now
 from core.db.model_defs import AgentNodeRun, AgentRun, AgentActionReceiptRecord, AgentValidatedCallRecord
 
-from .lifecycle import assert_run_claim
+from .lifecycle import RunLeaseLost, assert_run_claim
 from .run_repository import AgentRunRepository
 from .serialization import DuplicateJSONKeyError, strict_json_loads
 from .usage import sync_action_usage_projection
@@ -119,6 +119,24 @@ class AgentActionJournal:
     def _event(self, node, event_type, receipt):
         summary = {key: deepcopy(value) for key, value in receipt.items() if key not in {"arguments", "result", "error"}}
         return self.repo.append_event(run_id=self.run_id, node_run_id=node.id, event_type=event_type, payload=summary).sequence
+
+    def record_model_request_event(self, event: str, request: dict[str, Any]) -> None:
+        # 仅存调用元数据和公开摘要，避免把提示词或供应商内部推理写进运行事件。
+        fields = (
+            "sequence", "agent_key", "agent_name", "model", "status", "started_at", "finished_at",
+            "action_call_id", "elapsed_seconds", "usage", "available_tools", "selected_tools",
+            "decision_summary_requested", "public_decisions",
+        )
+        payload = {key: request[key] for key in fields if key in request}
+        try:
+            with self._transaction() as node:
+                self.repo.append_event(
+                    run_id=self.run_id, node_run_id=node.id, event_type=f"model_{event}", payload=payload,
+                )
+        except (RunLeaseLost, ActionStateConflict):
+            if event != "request_failed":
+                raise
+            # 已失权的失败由 Run 终止事件说明，保留调用方原有的退出原因。
 
     def _receipt_records(self, node, checkpoint, *, tool_call_id=None):
         return storage.receipt_records(self.repo.db, node, checkpoint, tool_call_id=tool_call_id)

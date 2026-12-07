@@ -16,7 +16,7 @@ import shutil
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import pypdf
 import pdfplumber
@@ -58,11 +58,12 @@ def resolve_document_asset_dir() -> Path:
     return path.resolve()
 
 
-def _document_dir(document_id: int) -> Path:
+def _document_dir(document_id: int, *, generation: bool = False) -> Path:
     normalized_id = int(document_id)
     if normalized_id < 1:
         raise ValueError("document_id 必须大于 0")
-    return resolve_document_asset_dir() / str(normalized_id)
+    root = resolve_document_asset_dir()
+    return (root / "generation" if generation else root) / str(normalized_id)
 
 
 def _write_bytes(path: Path, value: bytes) -> None:
@@ -179,6 +180,45 @@ def _normalized_source_bbox(
         page_width=page_width,
         page_height=page_height,
     )
+
+
+def _page_reading_sidebars(page: Any) -> list[dict[str, float]]:
+    """用长分隔线和邻接的独立闭合外框识别侧栏，避免把普通正文分栏和表格当成批注。"""
+
+    def box(shape: dict[str, Any]) -> dict[str, float]:
+        return _normalized_bbox(
+            x0=shape["x0"], top=shape["top"], x1=shape["x1"], bottom=shape["bottom"],
+            page_width=float(page.width), page_height=float(page.height),
+        )
+
+    dividers = []
+    for shape in [*page.lines, *page.rects]:
+        bounds = box(shape)
+        if (shape.get("stroke") or shape.get("fill")) and bounds["width"] <= 0.006 and bounds["height"] >= 0.5:
+            dividers.append(bounds)
+
+    panels = []
+    for shape in [*page.rects, *page.curves]:
+        if not shape.get("stroke") or (
+            shape.get("object_type") != "rect"
+            and not any(operation[0] == "h" for operation in shape.get("path", ()))
+        ):
+            continue
+        bounds = box(shape)
+        left, top, width, height = (bounds[key] for key in ("x", "y", "width", "height"))
+        if not (0.05 <= width <= 0.35 and 0.04 <= height < 0.85):
+            continue
+        for divider in dividers:
+            edge = divider["x"]
+            gutter = left - (edge + divider["width"]) if left >= 0.65 else edge - (left + width)
+            if (
+                (left >= 0.65 or left + width <= 0.35)
+                and 0.005 <= gutter <= 0.035
+                and divider["y"] <= top and top + height <= divider["y"] + divider["height"]
+            ):
+                panels.append(bounds)
+                break
+    return sorted(panels, key=lambda bounds: (bounds["x"], bounds["y"], -bounds["width"], -bounds["height"]))
 
 
 def _serializable_color(value: Any) -> list[float] | None:
@@ -949,6 +989,7 @@ def prepare_document_assets(
     document_id: int,
     source_path: str,
     original_filename: str,
+    generation: bool = False,
 ) -> dict[str, Any]:
     """保存原文件并生成可重建的通用页面资产。"""
 
@@ -960,7 +1001,7 @@ def prepare_document_assets(
     if not content_bytes:
         raise ValueError("上传原文件为空")
     source_sha256 = hashlib.sha256(content_bytes).hexdigest()
-    asset_dir = _document_dir(document_id)
+    asset_dir = _document_dir(document_id, generation=generation)
     revision_dir = asset_dir / "revisions" / source_sha256
     revision_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1017,6 +1058,7 @@ def prepare_document_assets(
                     "render_scale": scale,
                     "blocks": blocks,
                     "marks": marks,
+                    "reading_sidebars": _page_reading_sidebars(layout_page) if page_text else [],
                 }
             )
         layout_pdf.close()
@@ -1047,26 +1089,51 @@ def prepare_document_assets(
         },
         "prepared_at": datetime.now(timezone.utc).isoformat(),
     }
+    if generation:
+        manifest["generation_asset"] = True
     _write_manifest(asset_dir / "manifest.json", manifest)
     return {"manifest": manifest, "document_text": document_text}
 
 
-def load_document_manifest(document_id: int) -> dict[str, Any]:
-    manifest_path = _document_dir(document_id) / "manifest.json"
+def load_document_manifest(document_id: int, *, generation: bool = False) -> dict[str, Any]:
+    manifest_path = _document_dir(document_id, generation=generation) / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"文档资产尚未准备: document_id={int(document_id)}")
     value = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or int(value.get("document_id") or 0) != int(document_id):
+    if (not isinstance(value, dict) or int(value.get("document_id") or 0) != int(document_id)
+            or bool(value.get("generation_asset")) != generation):
         raise ValueError(f"文档 manifest 无效: document_id={int(document_id)}")
     return value
 
 
-def delete_document_assets(document_id: int) -> bool:
+def has_reusable_document_assets(document_id: int, content_hash: str, *, generation: bool = False) -> bool:
+    """确认既有解析具备同一原件，以及清单中列出的页面文件。"""
+    try:
+        manifest = load_document_manifest(document_id, generation=generation)
+        if manifest.get("schema_version") != MANIFEST_VERSION or manifest.get("source_sha256") != content_hash:
+            return False
+        _document_source_bytes(document_id, manifest)
+        pages = manifest["pages"]
+        if len(pages) != manifest["page_count"] or (manifest["media_type"] == "application/pdf" and not pages):
+            return False
+        asset_dir = _document_dir(document_id, generation=generation).resolve()
+        for page in pages:
+            for key in ("text_path", "image_path"):
+                path = (asset_dir / page[key]).resolve()
+                if asset_dir not in path.parents or not path.is_file():
+                    return False
+        return True
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def delete_document_assets(document_id: int, *, generation: bool = False) -> bool:
     """删除单个文档的派生资产，严格限定在资产根目录内。"""
 
     root = resolve_document_asset_dir().resolve()
-    target = _document_dir(document_id).resolve()
-    if root not in target.parents:
+    target = _document_dir(document_id, generation=generation).resolve()
+    parent = root / "generation" if generation else root
+    if target.parent != parent:
         raise ValueError("文档资产删除目标超出资产根目录")
     if not target.exists():
         return False
@@ -1082,11 +1149,14 @@ def _manifest_page(manifest: dict[str, Any], page_number: int) -> dict[str, Any]
     raise ValueError(f"页码不存在: page_number={normalized}")
 
 
-def document_page_text(document_id: int, page_number: int) -> str:
-    manifest = load_document_manifest(document_id)
+def document_page_text(
+    document_id: int, page_number: int, *, manifest: dict[str, Any] | None = None,
+) -> str:
+    manifest = manifest if manifest is not None else load_document_manifest(document_id)
     page = _manifest_page(manifest, page_number)
-    path = _document_dir(document_id) / str(page.get("text_path") or "")
-    if not path.is_file():
+    asset_dir = _document_dir(document_id, generation=bool(manifest.get("generation_asset"))).resolve()
+    path = (asset_dir / str(page.get("text_path") or "")).resolve()
+    if asset_dir not in path.parents or not path.is_file():
         raise FileNotFoundError(f"页面文本资产不存在: page_number={int(page_number)}")
     return path.read_text(encoding="utf-8")
 
@@ -1100,7 +1170,7 @@ def document_page_layout(document_id: int, page_number: int) -> list[dict[str, A
 def _document_source_bytes(document_id: int, manifest: dict[str, Any]) -> bytes:
     """只读取与当前资产指纹一致的原文件，防止派生布局串入其他修订。"""
 
-    asset_dir = _document_dir(document_id).resolve()
+    asset_dir = _document_dir(document_id, generation=bool(manifest.get("generation_asset"))).resolve()
     source_path = (asset_dir / str(manifest.get("source_path") or "")).resolve()
     if asset_dir not in source_path.parents or not source_path.is_file():
         raise FileNotFoundError("原文件不存在或超出文档资产目录")
@@ -1108,6 +1178,10 @@ def _document_source_bytes(document_id: int, manifest: dict[str, Any]) -> bytes:
     if hashlib.sha256(source_bytes).hexdigest() != manifest.get("source_sha256"):
         raise ValueError("原文件指纹与文档资产不一致")
     return source_bytes
+
+
+class AmbiguousTableLayout(ValueError):
+    """识别到了多列表格，但现有文字坐标无法可靠地映射到列。"""
 
 
 def _page_table_layouts(page: Any, blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1163,7 +1237,7 @@ def _page_table_layouts(page: Any, blocks: list[dict[str, Any]]) -> list[dict[st
                     if x0 <= center_x < x1 and top <= center_y < bottom:
                         # 文本 run 跨越网格线时不能凭中心点替它选择业务列。
                         if float(box["x0"]) < x0 - 1 or float(box["x1"]) > x1 + 1:
-                            raise ValueError(f"表格文本跨越单元格边界: run_id={run.get('run_id')}")
+                            raise AmbiguousTableLayout(f"表格文本跨越单元格边界: run_id={run.get('run_id')}")
                         segments.append({
                             "block_id": record["block_id"],
                             "text": str(run["text"]),
@@ -1177,46 +1251,50 @@ def _page_table_layouts(page: Any, blocks: list[dict[str, Any]]) -> list[dict[st
     return result
 
 
-def document_table_layouts(
-    document_id: int,
-    *,
-    manifest: dict[str, Any] | None = None,
-) -> dict[int, list[dict[str, Any]]]:
-    """只读解析同一 PDF 修订的表格，复用现有文本坐标且不重建文档资产。
+class PageReadingLayout(TypedDict):
+    sidebars: list[dict[str, float]]
+    tables: list[dict[str, Any]]
+    ambiguous_tables: bool
 
-    调用方已经读取过清单时可直接传入该清单，避免同一次语义准备重新读取
-    文件系统中的另一份清单，保证页面文本、布局和表格解析使用同一版本。
-    """
 
-    manifest = manifest if manifest is not None else load_document_manifest(document_id)
+def document_reading_layouts(document_id: int, manifest: dict[str, Any]) -> dict[int, PageReadingLayout]:
+    """对同一原始 PDF 解析侧栏与表格，复用归档的文字坐标。"""
     if manifest.get("media_type") != "application/pdf":
         return {}
     source_bytes = _document_source_bytes(document_id, manifest)
-    result: dict[int, list[dict[str, Any]]] = {}
+    recorded_pages = {page["page_number"]: page for page in manifest["pages"]}
+    result: dict[int, PageReadingLayout] = {}
     with pdfplumber.open(io.BytesIO(source_bytes)) as pdf:
-        if len(pdf.pages) != int(manifest["page_count"]):
-            raise ValueError("表格原 PDF 页数与资产清单不一致")
+        count = len(pdf.pages)
+        if count != manifest["page_count"] or count != len(manifest["pages"]) or set(recorded_pages) != set(range(1, count + 1)):
+            raise ValueError("原 PDF 页数或页码与资产清单不一致")
         for page in pdf.pages:
-            recorded_page = _manifest_page(manifest, int(page.page_number))
-            if any(
-                block.get("asset_source_sha256") != manifest["source_sha256"]
-                for block in recorded_page["blocks"]
-            ):
-                raise ValueError("表格页面布局与原 PDF 指纹不一致")
+            number = int(page.page_number)
+            recorded_page = recorded_pages[number]
             if not (
                 math.isclose(float(page.width), float(recorded_page["media_width"]), abs_tol=0.001)
                 and math.isclose(float(page.height), float(recorded_page["media_height"]), abs_tol=0.001)
             ):
-                raise ValueError("表格原 PDF 页面尺寸与布局资产不一致")
-            result[int(page.page_number)] = _page_table_layouts(page, list(recorded_page["blocks"]))
+                raise ValueError("原 PDF 页面尺寸与布局资产不一致")
+            sidebars = recorded_page.get("reading_sidebars")
+            if sidebars is None:
+                sidebars = _page_reading_sidebars(page) if recorded_page.get("text_chars") else []
+            result[number] = {"sidebars": sidebars, "tables": [], "ambiguous_tables": False}
+            try:
+                if recorded_page.get("text_chars"):
+                    result[number]["tables"] = _page_table_layouts(page, recorded_page["blocks"])
+            except AmbiguousTableLayout:
+                result[number]["ambiguous_tables"] = True
     return result
 
 
-def document_page_image_path(document_id: int, page_number: int) -> Path:
-    manifest = load_document_manifest(document_id)
+def document_page_image_path(
+    document_id: int, page_number: int, *, manifest: dict[str, Any] | None = None,
+) -> Path:
+    manifest = manifest if manifest is not None else load_document_manifest(document_id)
     page = _manifest_page(manifest, page_number)
-    path = (_document_dir(document_id) / str(page.get("image_path") or "")).resolve()
-    asset_dir = _document_dir(document_id).resolve()
+    asset_dir = _document_dir(document_id, generation=bool(manifest.get("generation_asset"))).resolve()
+    path = (asset_dir / str(page.get("image_path") or "")).resolve()
     if asset_dir not in path.parents or not path.is_file():
         raise FileNotFoundError(f"页面图像资产不存在: page_number={int(page_number)}")
     return path
@@ -1302,6 +1380,8 @@ def document_page_image_details(
     document_id: int,
     page_number: int,
     block_ids: list[str],
+    *,
+    manifest: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """按调用方实际声明的图片块读取源分辨率局部图，不修改文档资产或业务数据。"""
 
@@ -1313,7 +1393,7 @@ def document_page_image_details(
         raise ValueError("图片局部读取的 block_ids 不能重复")
     if not block_ids:
         return []
-    manifest = load_document_manifest(document_id)
+    manifest = manifest if manifest is not None else load_document_manifest(document_id)
     page = _manifest_page(manifest, page_number)
     source_hash = str(manifest.get("source_sha256") or "")
     blocks = {str(block.get("block_id") or ""): block for block in list(page.get("blocks") or [])}

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from typing import Optional
+from uuid import uuid4
 
 from fastapi import UploadFile
 from sqlalchemy.orm import Session
@@ -28,15 +29,16 @@ from modules.knowledge_base_components.document.document_ops import (
     update_document_impl,
 )
 from modules.knowledge_base_components.document.offline_parse import (
-    bind_parse_task_impl,
     cleanup_offline_file,
     create_pending_document_impl,
     mark_parse_failed_impl,
     mark_parse_retry_impl,
     parse_document_offline_impl,
     queue_document_parse_impl,
+    reserve_parse_retry_impl,
     save_upload_file_for_offline_parse,
 )
+from modules.knowledge_base_components.document.document_asset_service import has_reusable_document_assets
 from modules.knowledge_base_components.repositories.knowledge_document_repository import (
     KnowledgeDocumentRepository,
 )
@@ -95,29 +97,54 @@ class KnowledgeBaseModule:
         """
         上传入队门面。
 
-        这里收敛“文件落盘 + 建 pending 记录 + Celery 入队”三步编排，
-        让路由层只负责参数和权限校验。
+        原始文件按项目和类型查重，只有新文件需要登记并提交解析任务。
         """
-        file_path = await save_upload_file_for_offline_parse(file)
-        doc = create_pending_document_impl(
-            self,
-            filename=file.filename or "untitled",
-            doc_type=doc_type,
-            project_id=project_id,
-            db=db,
-            user_id=user_id,
-        )
+        file_path, content_hash = await save_upload_file_for_offline_parse(file)
+        repo = KnowledgeDocumentRepository(db)
+        task_id = str(uuid4())
+        try:
+            repo.lock_project_upload(project_id=project_id)
+            matches = [] if force else repo.list_uploads_by_hash(
+                project_id=project_id, doc_type=doc_type, content_hash=content_hash,
+            )
+            for existing in matches:
+                if existing.parse_status in ("pending", "parsing") or (
+                    existing.parse_status == "success" and has_reusable_document_assets(existing.id, content_hash)
+                ):
+                    cleanup_offline_file(file_path)
+                    repo.commit()
+                    return {"document": existing, "duplicate": True}
+            if matches:
+                doc = matches[0]
+                reserve_parse_retry_impl(doc, task_id, db)
+            else:
+                doc = create_pending_document_impl(
+                    self,
+                    filename=file.filename or "untitled",
+                    doc_type=doc_type,
+                    project_id=project_id,
+                    db=db,
+                    content_hash=content_hash,
+                    task_id=task_id,
+                    user_id=user_id,
+                )
+        except Exception:
+            repo.rollback()
+            cleanup_offline_file(file_path)
+            raise
         try:
             task = queue_document_parse_impl(
                 doc_id=doc.id,
                 file_path=file_path,
                 force=force,
                 user_id=user_id,
+                task_id=task_id,
             )
-            bind_parse_task_impl(doc.id, task.task_id, db)
             db.refresh(doc)
             return {
                 "document": doc,
+                "duplicate": bool(matches),
+                "requeued": bool(matches),
                 "task_id": task.task_id,
                 "queue_result": task.to_dict(),
             }
@@ -127,6 +154,7 @@ class KnowledgeBaseModule:
                 doc_id=doc.id,
                 error=e,
                 db=db,
+                task_id=task_id,
                 retry_count=doc.retry_count,
             )
             raise
@@ -297,9 +325,9 @@ class KnowledgeBaseModule:
         """更新文档门面。"""
         return update_document_impl(self, doc_id, filename, content, doc_type, db)
 
-    def delete_document(self, doc_id: int, db: Session):
+    def delete_document(self, doc_id: int, db: Session, *, project_id: int, user_id: int) -> list[int] | None:
         """删除文档门面。"""
-        return delete_document_impl(self, doc_id, db)
+        return delete_document_impl(self, doc_id, db, project_id=project_id, user_id=user_id)
 
     def move_document(
         self, project_id: int, doc_id: int, anchor_doc_id: int, position: str, db: Session

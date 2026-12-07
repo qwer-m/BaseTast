@@ -174,6 +174,7 @@ test('当前后端生成定义按顶层单主 Agent 投影，交付契约保留'
   assert.equal(definition.required_artifact_key, 'test_generation');
   assert.deepEqual(Object.keys(definition.input_schema.properties).sort(), [
     'batch_case_limit', 'case_budget', 'disable_result_cache', 'requirement', 'requirement_doc_id',
+    'requirement_source_kind',
   ]);
   assert.equal(definition.input_schema.properties.batch_case_limit.maximum, 20);
   assert.equal(Object.hasOwn(definition, 'nodes'), false);

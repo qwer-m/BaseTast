@@ -16,7 +16,6 @@ export const Dashboard = () => {
   const { logout, user } = useAuth();
   const navigate = useNavigate();
   const [openProjectCreateSignal, setOpenProjectCreateSignal] = useState(0);
-
   const controller = useDashboardController();
 
   const handleLogout = () => {
@@ -46,6 +45,7 @@ export const Dashboard = () => {
 
         <div className="dashboard-main dashboard-main-surface flex-grow-1 d-flex flex-column glass-panel rounded-3 overflow-hidden position-relative border-0">
           <DashboardTopBar
+            userId={user?.id}
             projectId={controller.projectId}
             projects={controller.projects}
             projectsLoading={controller.projectsLoading}

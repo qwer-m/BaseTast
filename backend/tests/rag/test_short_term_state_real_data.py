@@ -108,6 +108,44 @@ def test_manifest_history_survives_actual_state_round_trip(actual_input):
     assert restored.artifacts["context_retrievals"] == restored.action_state["context_retrievals"]
 
 
+def test_queries_reference_one_copy_of_each_returned_fragment_after_restore(actual_input):
+    from modules.agent_platform.context_agent_tools import retrieve_context
+    from modules.agent_platform.registry import ToolExecutionContext
+    from modules.agent_platform.test_generation_agent import _model_query, _model_retrieval_sources
+    from modules.knowledge_base_components.ports.context_memory_port import CONTEXT_TEXT_SEPARATOR
+
+    source = _source(actual_input)
+
+    def context(state):
+        return ToolExecutionContext(db=None, user_id=1, project_id=9, run_id=48, node_key="resolve_generation",
+                                    run_input={}, action_state=state,
+                                    context_provider=OnDemandContextProvider({source.source_kind: source}))
+
+    first = context({"retrieval_sources": {}})
+    arguments = {"query": actual_input["effective_facts"][0]["assertion"], "source_kinds": ["short_term_state"],
+                 "max_candidates": 5, "max_chars": 8000}
+    receipt = retrieve_context(first, arguments)
+    restored = context(json.loads(json.dumps(first.action_state, ensure_ascii=False)))
+    mixed = retrieve_context(restored, {**arguments, "source_kinds": ["short_term_state", "long_term_memory"]})
+    empty = retrieve_context(restored, {**arguments, "source_kinds": ["long_term_memory"]})
+    one, two, three = restored.action_state["context_retrievals"]
+    catalog = restored.action_state["retrieval_sources"]
+    assert [one["query_ref"], two["query_ref"], three["query_ref"]] == ["Q1", "Q2", "Q3"]
+    assert [receipt["query_ref"], mixed["query_ref"], empty["query_ref"]] == ["Q1", "Q2", "Q3"]
+    assert set(catalog) == set(one["source_refs"]) and one["source_refs"] == two["source_refs"]
+    assert len(catalog) > 0 and three["source_refs"] == []
+    assert two["manifest"]["unavailable_source_kinds"] == ["long_term_memory"]
+    assert one["manifest"] == receipt["manifest"] and two["manifest"] == mixed["manifest"]
+    assert CONTEXT_TEXT_SEPARATOR.join(catalog[ref]["text"] for ref in one["source_refs"]) == receipt["context_text"]
+    assert mixed["context_text"] == receipt["context_text"] and empty["context_text"] == ""
+    assert _model_query(three)["source_refs"] == []
+    assert _model_query(two)["source_refs"] == one["source_refs"]
+    assert _model_query(two)["unavailable_source_kinds"] == ["long_term_memory"]
+    assert {ref: item["text"] for ref, item in _model_retrieval_sources(restored.action_state).items()} == {
+        ref: item["text"] for ref, item in catalog.items()
+    }
+
+
 def test_character_budget_includes_fragment_separators(actual_input):
     source = _source(actual_input)
     query = ContextQuery(text=actual_input["effective_facts"][0]["assertion"], user_id=1, project_id=9,

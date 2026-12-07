@@ -15,8 +15,9 @@ from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
+from httpx import NetworkError, RemoteProtocolError
 from jsonschema import ValidationError, validate
-from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+from openai import APIError, AsyncOpenAI, DefaultAsyncHttpxClient
 
 from agents import (
     Agent,
@@ -41,7 +42,7 @@ from core.ai.ai_client import get_client_for_user
 from core.ai.providers.openai_compatible_provider import OpenAICompatibleProvider
 from core.ai.usage import normalized_usage
 from core.settings.config import settings
-from core.db.model_defs import AgentDefinition, AgentToolDefinition, KnowledgeDocument
+from core.db.model_defs import AgentDefinition, AgentToolDefinition
 from modules.knowledge_base_components.document.document_asset_service import (
     document_page_image_details,
     document_page_image_path,
@@ -51,6 +52,8 @@ from .registry import ToolExecutionContext, tool_registry
 from .retry_policy import AdaptiveConcurrency, CONCURRENCY_PRESSURE_FAILURE_KINDS, model_transport_failure_kind
 from .contracts import AgentMapConfig, WorkflowNode
 from .definition_repository import AgentDefinitionRepository
+from .generation_documents import get_requirement_document
+from .sources import GENERATION_DOCUMENT_KIND, KNOWLEDGE_DOCUMENT_KIND
 from .autonomous_tools import AutonomousToolLoop
 from .autonomous_budget import AgentSubtreeRequestBudgetExceeded
 from .output_repair import OutputRepairError, OutputValidationError, build_output_repair_guidance
@@ -83,6 +86,7 @@ class AgentOutputContract:
     map_config: Any = None
     candidate_validator: Callable[[dict[str, Any]], None] | None = None
     alternate_output_validators: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None
+    candidate_assembler: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
     def validate(
         self, definition: AgentDefinition, context: ToolExecutionContext,
@@ -212,12 +216,20 @@ class ToolArgumentsValidationError(ModelBehaviorError):
         schema_path = [str(part) for part in validation_error.absolute_schema_path]
         missing_fields = _schema_missing_fields(validation_error)
         excerpt = arguments_json[:240]
+        keyword = str(validation_error.validator or "unknown")
+        message = validation_error.message
+        size_details = {}
+        if keyword in {"maxItems", "minItems"} and isinstance(validation_error.instance, list):
+            count, limit = len(validation_error.instance), validation_error.validator_value
+            operator = "最多" if keyword == "maxItems" else "至少"
+            message = f"实际提交 {count} 项，允许{operator} {limit} 项。请按当前行动范围重新提交。"
+            size_details = {"received_items": count, "item_limit": limit}
         self.diagnostic = {
             "tool_key": tool_key,
-            "validation_keyword": str(validation_error.validator or "unknown"),
+            "validation_keyword": keyword,
             "instance_path": instance_path,
             "schema_path": schema_path,
-            "validation_message": validation_error.message,
+            "validation_message": message,
             "missing_fields": missing_fields,
             "arguments_chars": len(arguments_json),
             "arguments_sha256": hashlib.sha256(
@@ -225,6 +237,7 @@ class ToolArgumentsValidationError(ModelBehaviorError):
             ).hexdigest(),
             "arguments_excerpt": excerpt,
             "excerpt_truncated_after": len(excerpt) < len(arguments_json),
+            **size_details,
         }
         expected_fields = _declared_object_fields(validation_error.schema)
         misplaced_fields = []
@@ -262,8 +275,8 @@ class ToolArgumentsValidationError(ModelBehaviorError):
                           "移除额外层级并按原工具 Schema 重新提交，字段值必须保持真实来源依据")
         super().__init__(
             "工具参数不符合 Schema: "
-            f"tool={tool_key}; keyword={validation_error.validator or 'unknown'}; "
-            f"path={path_text}; message={validation_error.message}{missing_text}{relocation}"
+            f"tool={tool_key}; keyword={keyword}; "
+            f"path={path_text}; message={message}{missing_text}{relocation}"
         )
 
 
@@ -735,7 +748,17 @@ class _UsageObservedStream:
         return self
 
     async def __anext__(self):
-        chunk = await self._iterator.__anext__()
+        try:
+            chunk = await self._iterator.__anext__()
+        except (NetworkError, RemoteProtocolError) as error:
+            # 已打开的模型响应在读取时断开，区别于尚未建立连接。
+            error.model_response_stream_interrupted = True
+            raise
+        except APIError as error:
+            if type(error) is APIError:
+                # SDK 已建立响应流后，用裸 APIError 报告上游流中的错误帧。
+                error.model_stream_error_frame = True
+            raise
         usage = getattr(chunk, "usage", None)
         if usage is None:
             usage = getattr(getattr(chunk, "response", None), "usage", None)
@@ -956,7 +979,7 @@ def _tool_arguments_json(arguments_json: str) -> tuple[Any, list[dict[str, Any]]
 
 def _parse_function_arguments(
     tool_key: str, schema: dict[str, Any], arguments_json: str,
-    *, normalization_audit: dict[str, Any] | None = None,
+    *, normalization_audit: dict[str, Any] | None = None, defer_schema_validation: bool = False,
 ) -> dict[str, Any]:
     """领域工具和模型提交工具共享同一参数解析边界。"""
     raw_arguments = arguments_json or "{}"
@@ -968,7 +991,7 @@ def _parse_function_arguments(
             tool_key=tool_key, arguments_json=raw_arguments, json_error=exc,
         ) from exc
     try:
-        validate(instance=arguments, schema=schema)
+        validate(instance=arguments, schema={"type": "object"} if defer_schema_validation else schema)
     except ValidationError as exc:
         raise ToolArgumentsValidationError(
             tool_key=tool_key, arguments_json=raw_arguments, validation_error=exc,
@@ -1020,7 +1043,7 @@ def _strict_schema_preserves_contract(schema: dict[str, Any]) -> bool:
 
 
 def _output_submission_tool(
-    definition: AgentDefinition, execution_context: ToolExecutionContext,
+    definition: AgentDefinition, execution_context: ToolExecutionContext, *, defer_schema_validation: bool = False,
 ) -> FunctionTool:
     """将既有输出契约呈现为提交入口，完整验收仍由自主工具循环负责。"""
     schema = deepcopy(definition.output_schema)
@@ -1030,7 +1053,8 @@ def _output_submission_tool(
     async def invoke(context: Any, arguments_json: str) -> str:
         normalization_audit = {}
         output = _parse_function_arguments("submit_result", schema, arguments_json,
-                                           normalization_audit=normalization_audit)
+                                           normalization_audit=normalization_audit,
+                                           defer_schema_validation=defer_schema_validation)
         execution_context.executed_tools.append("submit_result")
         execution_context.tool_calls.append({
             "tool_key": "submit_result", "tool_call_id": context.tool_call_id,
@@ -1244,25 +1268,20 @@ def _runner_input(
     page_number = int(input_payload.get("page_number") or 0)
     if document_id < 1 or page_number < 1:
         raise ValueError("多模态文档页输入缺少有效 document_id 或 page_number")
-    document = (
-        execution_context.db.query(KnowledgeDocument)
-        .filter(
-            KnowledgeDocument.id == document_id,
-            KnowledgeDocument.project_id == execution_context.project_id,
-        )
-        .first()
+    generation_asset = input_payload.get("source_kind") == GENERATION_DOCUMENT_KIND
+    document = get_requirement_document(
+        execution_context.db, project_id=execution_context.project_id, document_id=document_id,
+        kind=GENERATION_DOCUMENT_KIND if generation_asset else KNOWLEDGE_DOCUMENT_KIND,
+        user_id=execution_context.user_id,
     )
-    if document is None or document.user_id not in (
-        None,
-        0,
-        execution_context.user_id,
-    ):
+    if document is None:
         raise ValueError("多模态文档页不存在或无权读取")
     if str(document.parse_status or "") != "success":
         raise ValueError("多模态文档页资产尚未准备完成")
 
-    image_path = document_page_image_path(document_id, page_number)
-    manifest = load_document_manifest(document_id)
+    manifest = (load_document_manifest(document_id, generation=True) if generation_asset
+                else load_document_manifest(document_id))
+    image_path = document_page_image_path(document_id, page_number, manifest=manifest)
     if str(input_payload.get("asset_source_sha256") or "") != str(
         manifest.get("source_sha256") or ""
     ):
@@ -1300,7 +1319,7 @@ def _runner_input(
         if isinstance(block, dict) and block.get("type") == "image"
     ]
     # 全景保留图文关系，原 PDF 局部重渲染保留嵌图细字；两者共享可信块锚点。
-    for detail in document_page_image_details(document_id, page_number, image_block_ids):
+    for detail in document_page_image_details(document_id, page_number, image_block_ids, manifest=manifest):
         content.append({
             "type": "input_text",
             "text": "下图是本页真实图片块的高清局部图，来源锚点为 " + json.dumps({
@@ -1740,6 +1759,7 @@ def _build_sdk_agent(
     request_diagnostics: ModelRequestDiagnostics | None = None,
     budget_observer: Callable[[], dict[str, Any]] | None = None,
     state_input_filter: _PersistentStateInputFilter | None = None,
+    defer_submission_schema: bool = False,
 ) -> tuple[Agent[Any], bool]:
     sdk_client_pool = sdk_client_pool or _SDKClientPool(allocated_clients)
     if definition_snapshots is not None:
@@ -1770,7 +1790,8 @@ def _build_sdk_agent(
     if include_output_submission:
         if any(tool.name == "submit_result" for tool in direct_tools):
             raise ValueError("专业 Agent 的提交工具与已绑定工具重名")
-        direct_tools.append(_output_submission_tool(agent_definition, execution_context))
+        direct_tools.append(_output_submission_tool(agent_definition, execution_context,
+                                                    defer_schema_validation=defer_submission_schema))
     if execution_context.action_journal is not None:
         non_state_only_handlers = [
             definition.handler_key for definition in bound_tools
@@ -1952,6 +1973,26 @@ def _build_sdk_agent(
     tools = [_render_image_tool_result(tool, image_definitions[tool.name], execution_context)
              if tool.name in image_definitions else tool for tool in tools]
     instructions = str(agent_definition.instructions or "")
+    sdk_tools = tools
+    decision_capture = None
+    if runtime_config.get("public_decision_log") and request_diagnostics is not None:
+        from . import public_decisions
+
+        instructions += public_decisions.INSTRUCTIONS
+        sdk_tools = []
+        for tool in tools:
+            if isinstance(tool, FunctionTool):
+                schema = public_decisions.tool_schema(tool.params_json_schema)
+                tool = replace(tool, params_json_schema=schema,
+                               strict_json_schema=_strict_schema_preserves_contract(schema))
+            sdk_tools.append(tool)
+
+        def decision_capture(output, *, available_tools):
+            return public_decisions.capture(
+                output, available_tools=available_tools,
+                parse_tool_arguments=lambda text: _tool_arguments_json(text)[0],
+            )
+
     from .conflict_confirmation import confirmation_instructions
     if (not runtime_config.get("model_material_provider")
             and runtime_config.get("confirmation_context_mode") != "domain_input"):
@@ -2014,7 +2055,7 @@ def _build_sdk_agent(
             sdk_client_pool=sdk_client_pool,
             model_route_override=model_route_override,
         ),
-        tools=tools,
+        tools=sdk_tools,
         model_settings=model_settings,
         output_type=_sdk_output_type(
             agent_definition,
@@ -2036,7 +2077,8 @@ def _build_sdk_agent(
             "agent_definition_id": agent_definition.id,
             "model": {"name": model_name, "route": model_route},
             "request_timeout_seconds": request_timeout_seconds or runtime_config.get("request_timeout_seconds"),
-        })
+        }, tool_catalog=(lambda: sorted(action_filter.available_tool_names())) if action_filter is not None else None,
+            decision_capture=decision_capture)
     return agent, has_tools
 
 
@@ -2104,17 +2146,12 @@ async def _run_sdk_agent_async(
     # 在 Runner 创建后台任务前设置共享对象，不能靠子任务重置后的 ContextVar 标量传用量。
     token = _stream_usage_session.set(_StreamUsageSession() if stream_response else None)
     try:
-        operation = run_until_submission()
         if request_timeout_seconds is None:
-            return await operation
-        return await asyncio.wait_for(
-            operation,
-            timeout=float(request_timeout_seconds),
-        )
-    except TimeoutError as exc:
-        raise TimeoutError(
-            f"Agent 调用超过硬超时 {float(request_timeout_seconds):g} 秒"
-        ) from exc
+            return await run_until_submission()
+        try:
+            return await asyncio.wait_for(run_until_submission(), timeout=float(request_timeout_seconds))
+        except TimeoutError as exc:
+            raise TimeoutError(f"Agent 调用超过硬超时 {float(request_timeout_seconds):g} 秒") from exc
     finally:
         _stream_usage_session.reset(token)
 
@@ -2124,7 +2161,13 @@ def _current_action_errors(context: ToolExecutionContext) -> list[dict[str, Any]
 
     if context.action_journal is None:
         return []
-    return context.action_journal.failure_projection(state_hash=action_state_hash(context.action_state))
+    failures = context.action_journal.failure_projection(state_hash=action_state_hash(context.action_state))
+    for failure in failures:
+        diagnostic = (failure["error"].get("feedback") or {}).get("diagnostic") or {}
+        if "received_items" in diagnostic:
+            # 数量错误可直接按回执修正，原提案仍在行动历史与完整日志中。
+            failure.pop("arguments", None)
+    return failures
 
 
 class _ActionCatalogModel(Model):
@@ -2243,6 +2286,12 @@ class _PersistentStateInputFilter:
         self._committed_tools = set(runtime_config.get("committed_action_tools") or [])
         if not self._committed_tools <= set(runtime_config.get("tool_keys") or []):
             raise ValueError("已提交行动的上下文策略只能引用实际绑定工具")
+        self._committed_result_fields = runtime_config.get("committed_result_fields", {})
+        if (not isinstance(self._committed_result_fields, dict)
+                or not self._committed_result_fields.keys() <= self._committed_tools
+                or any(not isinstance(fields, list) or any(not isinstance(key, str) or not key for key in fields)
+                       for fields in self._committed_result_fields.values())):
+            raise ValueError("行动回执摘要须为已提交工具声明保留的结果字段")
         self._resolved_failure_scopes = dict(runtime_config.get("resolved_failure_scopes") or {})
         if (not set(self._resolved_failure_scopes) <= self._committed_tools
                 or any(not isinstance(scope, dict) or set(scope) != {"items", "id", "version"}
@@ -2549,9 +2598,14 @@ class _PersistentStateInputFilter:
                     or receipt["arguments_hash"] != action_state_hash({"arguments_json": item["arguments"]})
                     or receipt["result_ref"]["sha256"] != action_state_hash({"output": output["output"]})):
                 raise ValueError("已提交行动的历史参数或结果与不可变回执不一致")
-            compacted[call_id] = {"tool_call_id": call_id, "tool_key": item["name"],
+            tool = item["name"]
+            result = strict_json_loads(output["output"])
+            # 原回执核验通过后才生成模型视图。已进入当前状态的正文无需再随历史传递。
+            if tool in self._committed_result_fields:
+                result = {key: result[key] for key in self._committed_result_fields[tool]}
+            compacted[call_id] = {"tool_call_id": call_id, "tool_key": tool,
                 "arguments_hash": receipt["arguments_hash"], "post_state_hash": receipt["post_state_hash"],
-                "result": strict_json_loads(output["output"]),
+                "result": result,
                 "status": "committed", "content_location": "正文已保存；需要详情时按当前编号读取，不重新生成。"}
         result, pending = [], []
 
@@ -2675,6 +2729,8 @@ def _managed_agent_call_identity(
             "candidate_validator": callback_identity(contract.candidate_validator),
             "alternate_output_validators": {key: callback_identity(value)
                 for key, value in sorted((contract.alternate_output_validators or {}).items())},
+            **({"candidate_assembler": callback_identity(contract.candidate_assembler)}
+               if contract.candidate_assembler is not None else {}),
         }),
     }
 
@@ -2685,8 +2741,12 @@ def _revalidate_managed_agent_call(
 ) -> dict[str, Any]:
     from .action_journal import ActionStateConflict
 
+    raw_output = deepcopy(saved["raw_output"])
     try:
-        output = contract.validate(definition, context, deepcopy(saved["raw_output"]))
+        if (contract.candidate_assembler is not None
+                and contract.candidate_assembler(deepcopy(raw_output)) != raw_output):
+            raise ValueError("专业回执必须保存完整候选")
+        output = contract.validate(definition, context, raw_output)
     except Exception as error:
         raise ActionStateConflict("专业回执的原始候选未通过当前完整输出契约") from error
     if output != saved["output"]:
@@ -2786,9 +2846,13 @@ async def run_agent_async(
     require_validated_submission: bool = False,
     captured_definitions: dict[str, tuple[AgentDefinition, list[AgentToolDefinition]]] | None = None,
 ) -> AgentExecutionResult:
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
     tool_call_start = len(execution_context.tool_calls)
     journal = execution_context.action_journal
-    request_diagnostics = request_diagnostics or ModelRequestDiagnostics(journal=journal)
+    request_diagnostics = request_diagnostics or ModelRequestDiagnostics(
+        journal=journal, on_event=journal.record_model_request_event if journal is not None else None,
+    )
     client = model_client if model_client is not None else get_client_for_user(execution_context.user_id, db)
     if journal is not None:
         # 一个行动阶段固定真实定义与客户端，ORM 提交或配置修改不能改变正在执行的契约。
@@ -2836,7 +2900,6 @@ async def run_agent_async(
         deepcopy(captured_definitions) if captured_definitions is not None
         else {} if cache_node is not None or journal is not None else None
     )
-    cache_semantic_hash = None
     autonomous_loop = None
     budget_hooks = shared_budget_hooks
     if managed_max_turns is not None:
@@ -2846,6 +2909,10 @@ async def run_agent_async(
         request_timeout_seconds=request_timeout_seconds,
         session_timeout_seconds=session_timeout_seconds,
         managed_max_turns=managed_max_turns,
+    )
+    session_deadline = (
+        started_at + session_timeout_seconds
+        if journal is not None and session_timeout_seconds is not None else None
     )
     if runtime_config.get("state_initializer") and journal is None:
         raise ValueError("持久自主 Agent 必须由带行动日志的运行时执行")
@@ -2881,6 +2948,7 @@ async def run_agent_async(
             max_tool_calls=int(request_budget["attempted_requests"]),
             action_context=execution_context if journal is not None else None,
             budget_snapshot=budget_hooks.snapshot,
+            assemble_submission=output_contract.candidate_assembler,
         )
     if journal is not None:
         if execution_node is None:
@@ -2951,6 +3019,7 @@ async def run_agent_async(
             *, agent_key: str, input_payload: dict[str, Any], item_postprocessor: str | None = None,
             validate_candidate: Callable[[dict[str, Any]], None] | None = None,
             alternate_output_validators: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
+            assemble_candidate: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         ) -> dict[str, Any]:
             """领域工具负责构造可信输入；SDK 只执行授权能力并完成原有逐项验收。"""
             if agent_key not in allowed_agents:
@@ -2979,6 +3048,7 @@ async def run_agent_async(
                 AgentMapConfig(item_postprocessor=item_postprocessor) if item_postprocessor else None,
                 candidate_validator=validate_candidate,
                 alternate_output_validators=alternate_output_validators,
+                candidate_assembler=assemble_candidate,
             )
             from .action_journal import action_state_hash
 
@@ -3061,7 +3131,8 @@ async def run_agent_async(
             return output
 
         execution_context.invoke_agent = invoke_agent
-    try:
+    async def execute_session(input_payload):
+        cache_semantic_hash = None
         agent, has_tools = _build_sdk_agent(
             db=db,
             client=client,
@@ -3082,6 +3153,7 @@ async def run_agent_async(
             request_diagnostics=request_diagnostics,
             budget_observer=budget_hooks.observe if budget_hooks is not None else None,
             state_input_filter=state_input_filter,
+            defer_submission_schema=output_contract is not None and output_contract.candidate_assembler is not None,
         )
         request_diagnostics.register_agent(agent, {
             "session_timeout_seconds": session_timeout_seconds,
@@ -3184,7 +3256,7 @@ async def run_agent_async(
                 tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1),
                 call_model_input_filter=state_input_filter,
             ),
-            request_timeout_seconds=session_timeout_seconds,
+            request_timeout_seconds=session_timeout_seconds if session_deadline is None else None,
             hooks=ObservedRunHooks(request_diagnostics, budget_hooks, stream_usage_resolver=_resolve_stream_provider_usage),
             submission_loop=autonomous_loop,
             stream_response=bool(runtime_config.get("stream_response", False)),
@@ -3243,6 +3315,15 @@ async def run_agent_async(
             budget_usage=budget_hooks.snapshot() if budget_hooks is not None else {},
             model_requests=request_diagnostics.requests,
         )
+    try:
+        # 恢复旧动作、复验交付和继续推理共用同一截止时间；恢复完成后不再重新开始计时。
+        async with asyncio.timeout_at(session_deadline):
+            if session_deadline is not None and loop.time() >= session_deadline:
+                raise TimeoutError("Agent 持久会话已达到阶段时限")
+            result = await execute_session(input_payload)
+            if session_deadline is not None and loop.time() >= session_deadline:
+                raise TimeoutError("Agent 持久会话已达到阶段时限")
+            return result
     except BaseException as exc:
         from .conflict_confirmation import ConflictConfirmationRequired
         if isinstance(exc, ConflictConfirmationRequired):
@@ -3255,7 +3336,8 @@ async def run_agent_async(
         if budget_hooks is not None:
             # 请求已确定结束但未收到用量时保留全部预留，状态不能继续伪装成正在等待。
             budget_hooks.interrupt_requests(execution_context=execution_context)
-        request_diagnostics.record_failure(exc, execution_context=execution_context)
+        # 父级退出时收敛整棵调用树的请求状态；单个专业会话只关闭自己的记录。
+        request_diagnostics.record_failure(exc, execution_context=execution_context if journal is None else None)
         if not isinstance(exc, Exception):
             raise
         original_error = exc

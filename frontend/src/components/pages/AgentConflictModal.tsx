@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { Button, Form, Modal, ProgressBar, Spinner } from 'react-bootstrap';
 import { FiArrowLeft, FiArrowRight, FiCheck, FiMessageSquare } from 'react-icons/fi';
 import type { AgentApproval } from '../agent-platform/types';
@@ -16,14 +16,21 @@ type ConflictItem = {
   };
 };
 
-export function AgentConflictModal({ approval, show, onHide, onComplete, submitError }: {
+export function AgentConflictModal({ approval, show, onHide, onComplete, submitError, contextLabel }: {
   approval: AgentApproval; show: boolean; onHide: () => void;
   onComplete: (answers: Record<string, string>) => Promise<boolean>;
   submitError: string | null;
+  contextLabel?: string;
 }) {
+  const dialogId = useId();
+  const titleId = `${dialogId}-title`;
+  const descriptionId = `${dialogId}-description`;
+  const questionId = `${dialogId}-question`;
+  const helpId = `${dialogId}-help`;
   const items = approval.request_payload.items as ConflictItem[];
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [answers, setAnswers] = useState<Record<string, string>>(() =>
+    Object.fromEntries(items.map(({ id }) => [id, approval.previous_answers[id]?.answer ?? ''])));
+  const [activeIndex, setActiveIndex] = useState(() => Math.max(0, items.findIndex(({ id }) => !answers[id].trim())));
   const [saving, setSaving] = useState(false);
   const [submitFailed, setSubmitFailed] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -42,16 +49,17 @@ export function AgentConflictModal({ approval, show, onHide, onComplete, submitE
   useLayoutEffect(focusQuestion, [activeIndex]);
 
   if (!item) return null;
+  const previousAnswer = approval.previous_answers[item.id];
 
   return (
     <Modal show={show} onHide={onHide} onEntered={focusQuestion}
-      centered scrollable dialogClassName="agent-clarification-dialog" aria-labelledby="agent-conflict-title"
-      aria-describedby="agent-conflict-description" backdrop={saving ? 'static' : true} keyboard={!saving}>
+      centered scrollable dialogClassName="agent-clarification-dialog" aria-labelledby={titleId}
+      aria-describedby={descriptionId} backdrop={saving ? 'static' : true} keyboard={!saving}>
       <Modal.Header closeButton={!saving} closeLabel="关闭">
         <span className="agent-clarification-icon" aria-hidden="true"><FiMessageSquare /></span>
         <div>
-          <Modal.Title as="h1" id="agent-conflict-title">确认需求规则</Modal.Title>
-          <p id="agent-conflict-description">生成已暂停。答完 {items.length} 项并提交后继续。</p>
+          <Modal.Title as="h1" id={titleId}>确认需求规则</Modal.Title>
+          <p id={descriptionId}>{contextLabel && `${contextLabel}。 `}生成已暂停。答完 {items.length} 项并提交后继续。</p>
         </div>
       </Modal.Header>
       <Form className="agent-clarification-form" aria-busy={saving} onSubmit={async (event) => {
@@ -87,28 +95,32 @@ export function AgentConflictModal({ approval, show, onHide, onComplete, submitE
                   <button type="button" className="agent-clarification-step" disabled={saving}
                     ref={index === activeIndex ? currentStepRef : undefined}
                     aria-current={index === activeIndex ? 'step' : undefined}
-                    aria-label={`第 ${index + 1} 项：${entry.coverage_fragment}，${answered[index] ? '已回答' : '待回答'}`}
+                    aria-label={`第 ${index + 1} 项：${entry.reason}，${answered[index] ? '已回答' : '待回答'}`}
                     onClick={() => setActiveIndex(index)}>
                     <span className="agent-clarification-step-number" aria-hidden="true">
                       {answered[index] ? <FiCheck /> : index + 1}
                     </span>
-                    <span className="agent-clarification-step-title">{entry.coverage_fragment}</span>
+                    <span className="agent-clarification-step-title">{entry.reason}</span>
                   </button>
                 </li>
               ))}
             </ol>
           </nav>
-          <section className="agent-clarification-question" aria-labelledby="agent-conflict-question">
+          <section className="agent-clarification-question" aria-labelledby={questionId}>
             <p className="agent-clarification-index">第 {activeIndex + 1} 项 / 共 {items.length} 项</p>
-            <h2 id="agent-conflict-question" ref={headingRef} tabIndex={-1}>{item.coverage_fragment}</h2>
-            <p className="agent-clarification-reason">{item.reason}</p>
-            <Form.Group controlId="agent-conflict-answer">
+            <h2 id={questionId} className="agent-clarification-reason" ref={headingRef} tabIndex={-1}>{item.reason}</h2>
+            <p className="agent-clarification-scope">关联范围 · {item.coverage_fragment}</p>
+            <Form.Group controlId={`${dialogId}-answer`}>
               <Form.Label>你的答复</Form.Label>
-              <Form.Control as="textarea" rows={3} required disabled={saving} aria-describedby="agent-conflict-help"
+              <Form.Control as="textarea" rows={3} required disabled={saving} aria-describedby={helpId}
                 maxLength={4000} value={answers[item.id] || ''}
                 onChange={(event) => setAnswers((current) => ({ ...current, [item.id]: event.target.value }))}
                 placeholder="写下本次应采用的规则" />
-              <Form.Text id="agent-conflict-help">填写后可继续；本次不测的事项可写明排除范围。</Form.Text>
+              <Form.Text id={helpId}>
+                {previousAnswer
+                  ? `沿用第 ${previousAnswer.approval_id} 份确认单的答复，可修改。`
+                  : '填写后可继续。如果本次有明确的排除范围，可以写在答复中。'}
+              </Form.Text>
             </Form.Group>
             {item.facts.length > 0 && <details key={item.id} className="agent-clarification-evidence">
               <summary>查看来源（{item.facts.length} 条）</summary>

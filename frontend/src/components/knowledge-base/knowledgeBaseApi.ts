@@ -29,6 +29,8 @@ export type KnowledgeDocumentDetailResponse = {
 
 export type UploadKnowledgeDocumentResponse = {
   success: boolean;
+  duplicate: boolean;
+  requeued: boolean;
   id: number;
   filename: string;
 };
@@ -68,7 +70,7 @@ export const uploadKnowledgeDocument = (uploadData: FormData) =>
   api.upload<UploadKnowledgeDocumentResponse>("/api/upload-knowledge", uploadData);
 
 export const deleteKnowledgeDocument = (documentId: number) =>
-  api.delete<KnowledgeMutationResponse>(`/api/knowledge/${documentId}`);
+  api.delete<KnowledgeMutationResponse & { deleted_run_ids?: number[] }>(`/api/knowledge/${documentId}`);
 
 export const moveKnowledgeDocument = (payload: {
   project_id: number;

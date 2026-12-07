@@ -15,6 +15,7 @@ import {
 import { useAgentWorkspace } from '../agent-platform/useAgentWorkspace';
 import { AgentErrorDetails, AgentNodeDetailModal, JsonView } from './AgentNodeDetailModal';
 import { GeneratedCaseList } from '../agent-platform/GeneratedCaseList';
+import { RunActivityTimeline } from '../agent-platform/RunActivityTimeline';
 import { AgentConflictModal } from './AgentConflictModal';
 import { actualModelDisplay, executionAgent, executionDisplayStages, nodeProgress, workspaceExecution } from '../agent-platform/runPresentation';
 import type { ExecutionAgent } from '../agent-platform/runPresentation';
@@ -62,7 +63,7 @@ const businessStageVariant: Record<BusinessStageStatus, string> = {
 const parseStatusLabel = {
   pending: '等待解析',
   parsing: '解析中',
-  success: '可使用',
+  success: '校验页面资产中',
   failed: '解析失败',
 } as const;
 
@@ -211,6 +212,7 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
   const runBusy = Boolean(
     controller.activeRun && ['pending', 'running', 'waiting_approval'].includes(controller.activeRun.status),
   );
+  const currentDocumentBusy = runBusy && controller.activeRun?.input_payload.requirement_doc_id === controller.requirementDocId;
   const resetAttemptDisabled = Boolean(
     !controller.activeRun
     || ['pending', 'running', 'waiting_approval'].includes(controller.activeRun.status)
@@ -219,12 +221,14 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
     || controller.submitting,
   );
   const retryAvailable = Boolean(controller.activeRun
+    && controller.requirementDocId
+    && controller.activeRun.input_payload.requirement_doc_id === controller.requirementDocId
     && ['failed', 'cancelled'].includes(controller.activeRun.status));
   const retryTitle = controller.uploading
     ? '需求文档正在上传，请等待上传完成'
     : controller.resettingAttempt
       ? '正在重置执行次数，请稍候'
-      : `沿用 Run #${controller.activeRun?.id} 的原需求和 ${controller.activeRun?.input_payload.case_budget} 条用例目标，继续未完成任务`;
+      : `沿用原需求和 ${controller.activeRun?.input_payload.case_budget} 条用例目标，继续未完成任务`;
   const resetAttemptTitle = !controller.activeRun
     ? '当前没有可重置的运行'
     : ['pending', 'running', 'waiting_approval'].includes(controller.activeRun.status)
@@ -246,6 +250,7 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
   const selectedNodeRun = agentRuns.find((node) => node.node_key === selectedNodeKey);
   const selectedAgent = selectedNodeRun ? executionAgent(controller.activeRun, selectedNodeRun) : undefined;
   const execution = workspaceExecution(controller.activeRun, controller.selectedWorkflow);
+  const networkDefinition = execution.definition?.execution_mode === 'agent_network' ? execution.definition : null;
   const workflowNodes = execution.definition?.execution_mode === 'dag' ? execution.definition.nodes : [];
   const hierarchyStages = executionDisplayStages(execution.definition);
   const currentNodeStage = controller.activeRun?.current_node_key
@@ -272,7 +277,11 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
   const selectedNodeTiming = selectedNodeRun && controller.activeRun
     ? nodeTiming(selectedNodeRun, clockMs)
     : null;
-  const sourceReady = Boolean(selectedDocument && selectedDocument.parse_status === 'success');
+  const sourceReady = controller.sourceReadiness?.ready === true;
+  const sourceStatus = controller.sourceReadiness
+    ? sourceReady ? '可用于生成' : '无法用于生成'
+    : selectedDocument ? parseStatusLabel[selectedDocument.parse_status] : '';
+  const sourceProblem = controller.sourceReadiness?.error ?? selectedDocument?.parse_error;
   const hierarchyConfigured = hierarchyStages.length > 0;
 
   useEffect(() => {
@@ -305,6 +314,47 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
     return <div className="agent-workspace-empty">请先选择项目</div>;
   }
 
+  const stageHierarchy = hierarchyConfigured && (
+    <div className="agent-hierarchy" aria-label="本次运行执行结构">
+      {hierarchyStages.map((stage, index) => {
+        const stageState = stageStatus(controller.activeRun, stage.node_keys);
+        return (
+          <div className="agent-stage-container" key={stage.stage_key}>
+            <button
+              type="button"
+              className={`agent-hierarchy-stage is-${stageState}${selectedStage?.stage_key === stage.stage_key ? ' is-selected' : ''}`}
+              onClick={() => {
+                if (networkDefinition && visibleAgentRuns[0]) {
+                  setSelectedNodeKey(visibleAgentRuns[0].node_key);
+                  return;
+                }
+                setSelectedStageKey(stage.stage_key);
+                setSelectedNodeKey(null);
+              }}
+              aria-pressed={networkDefinition ? undefined : selectedStage?.stage_key === stage.stage_key}
+              aria-haspopup={networkDefinition && visibleAgentRuns.length ? 'dialog' : undefined}
+              aria-controls={networkDefinition ? undefined : 'agent-stage-node-list'}
+            >
+              <span className="agent-hierarchy-index">{index + 1}</span>
+              <div>
+                <strong>{stage.label}</strong>
+                <small>{stage.description}</small>
+              </div>
+              {!(hierarchyStages.length === 1 && stageState === 'success' && controller.activeRun?.status === 'success') && <Badge bg={businessStageVariant[stageState]}>
+                {businessStageLabel[stageState]}
+              </Badge>}
+            </button>
+            {conflictApproval && controller.activeRun?.nodes.some((node) =>
+              node.id === conflictApproval.node_run_id && stage.node_keys.includes(node.node_key)) && (
+              <Button className="agent-pending-confirmation" size="sm" variant="warning"
+                onClick={() => setOpenConflictApprovalId(conflictApproval.id)} aria-haspopup="dialog">确认规则</Button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div className="agent-workspace workbench-shell">
       {controller.error && (
@@ -332,10 +382,11 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
                 ? '正在上传…'
                 : selectedDocument ? '重新上传需求文档' : '上传需求文档'}</span>
               <small>{selectedDocument
-                ? `${selectedDocument.filename} · ${parseStatusLabel[selectedDocument.parse_status]}`
-                : '上传后将准备页面资产，完成后可开始生成'}</small>
+                ? `${selectedDocument.filename} · ${sourceStatus}`
+                : '上传带可提取文字层的 PDF'}</small>
               <input
                 type="file"
+                accept=".pdf,application/pdf"
                 aria-label="上传需求文档"
                 disabled={controller.uploading || controller.submitting}
                 onChange={(event) => {
@@ -345,6 +396,13 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
                 }}
               />
             </label>
+            {selectedDocument && <Button type="button" variant="link" size="sm"
+              disabled={controller.uploading || controller.submitting}
+              onClick={() => void controller.removeRequirement()}>移除当前需求</Button>}
+            {sourceProblem && <div className="text-danger" role="alert">{sourceProblem}</div>}
+            {controller.sourceReadiness?.warnings.map((warning) => (
+              <Form.Text key={warning} className="d-block">{warning}</Form.Text>
+            ))}
 
             <div className="agent-generation-settings">
               <Form.Group controlId="agent-case-budget">
@@ -363,11 +421,11 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
                 onClick={() => void controller.runWorkflow()}
                 disabled={
                   controller.submitting
-                  || runBusy
+                  || currentDocumentBusy
                   || !controller.selectedWorkflow
                   || !sourceReady
                 }
-                title={runBusy ? '已有生成任务正在等待或执行' : '开始生成测试用例'}
+                title={currentDocumentBusy ? '当前需求已有生成任务正在等待或执行' : '开始生成测试用例'}
               >
                 {controller.submitting && !controller.retrying
                   ? <Spinner size="sm" aria-hidden="true" /> : <FaPlay aria-hidden="true" />} 开始生成
@@ -434,41 +492,15 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
             <AgentErrorDetails className="agent-run-error" message={`${execution.error}。无法确认本次运行的执行结构，请检查运行契约。`} />
           )}
 
-          {hierarchyConfigured && (
-            <div className="agent-hierarchy" aria-label="本次运行执行结构">
-              {hierarchyStages.map((stage, index) => {
-                const stageState = stageStatus(controller.activeRun, stage.node_keys);
-                return (
-                  <div className="agent-stage-container" key={stage.stage_key}>
-                  <button
-                    type="button"
-                    className={`agent-hierarchy-stage is-${stageState}${selectedStage?.stage_key === stage.stage_key ? ' is-selected' : ''}`}
-                    onClick={() => {
-                      setSelectedStageKey(stage.stage_key);
-                      setSelectedNodeKey(null);
-                    }}
-                    aria-pressed={selectedStage?.stage_key === stage.stage_key}
-                    aria-controls="agent-stage-node-list"
-                  >
-                    <span className="agent-hierarchy-index">{index + 1}</span>
-                    <div>
-                      <strong>{stage.label}</strong>
-                      <small>{stage.description}</small>
-                    </div>
-                    {!(hierarchyStages.length === 1 && stageState === 'success' && controller.activeRun?.status === 'success') && <Badge bg={businessStageVariant[stageState]}>
-                      {businessStageLabel[stageState]}
-                    </Badge>}
-                  </button>
-                  {conflictApproval && controller.activeRun?.nodes.some((node) =>
-                    node.id === conflictApproval.node_run_id && stage.node_keys.includes(node.node_key)) && (
-                    <Button className="agent-pending-confirmation" size="sm" variant="warning"
-                      onClick={() => setOpenConflictApprovalId(conflictApproval.id)} aria-haspopup="dialog">确认规则</Button>
-                  )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          {controller.activeRun && networkDefinition ? (
+            <RunActivityTimeline
+              key={controller.activeRun.id}
+              run={controller.activeRun}
+              entryAgentKey={networkDefinition.entry_agent_key}
+              caseCount={cases.length}
+              entryStage={stageHierarchy}
+            />
+          ) : stageHierarchy}
 
           {!hierarchyConfigured && conflictApproval && (
             <div className="agent-pending-confirmation-panel" role="alert">
@@ -500,7 +532,7 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
                   ? `${selectedStage.label}阶段已激活 ${visibleAgentRuns.length} 个智能体`
                   : `本次运行已激活 ${visibleAgentRuns.length} 个智能体`}
               </span>
-              {visibleAgentRuns.length > 0 ? (
+              {networkDefinition ? null : visibleAgentRuns.length > 0 ? (
                 <div
                   className="agent-node-list"
                   id="agent-stage-node-list"
@@ -588,7 +620,7 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
           <div className="agent-section-heading">
             <div>
               <h3>生成的测试用例</h3>
-              {cases.length > 0 && <p>生成 Run #{controller.activeRun?.id} · 已交付</p>}
+              {cases.length > 0 && <p>生成 Run #{controller.activeRun?.generation_number} · 已交付</p>}
             </div>
             <div className="agent-active-run-tools">
               <Button
@@ -652,7 +684,7 @@ export function AgentWorkspace({ projectId, onLog }: Props) {
           <div className="text-muted small">
             来源：{controller.reuseCandidate?.source_filename || '原需求文档'}
             {controller.reuseCandidate?.run_id
-              ? ` · Run #${controller.reuseCandidate.run_id}`
+              ? ` · 生成 Run #${controller.reuseCandidate.generation_number}`
               : ''}
           </div>
         </Modal.Body>

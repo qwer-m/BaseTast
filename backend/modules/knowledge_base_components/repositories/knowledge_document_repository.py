@@ -7,18 +7,23 @@ from typing import Iterable, Optional
 from datetime import datetime
 
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session, aliased, defer
 
 from core.db.model_defs import KnowledgeDocument, Project
 
 
+MARKDOWN_DOC_TYPE = "markdown"
+
 USER_MANAGED_DOC_TYPES = (
     "requirement",
     "test_case",
+    MARKDOWN_DOC_TYPE,
     "prototype",
     "product_requirement",
     "incomplete",
 )
+
+
 class KnowledgeDocumentRepository:
     """Session-backed repository for KnowledgeDocument."""
 
@@ -40,8 +45,9 @@ class KnowledgeDocumentRepository:
     def refresh(self, doc: KnowledgeDocument) -> None:
         self.db.refresh(doc)
 
-    def get_by_id(self, doc_id: int) -> Optional[KnowledgeDocument]:
-        return self.db.query(KnowledgeDocument).filter(KnowledgeDocument.id == doc_id).first()
+    def get_by_id(self, doc_id: int, *, for_update: bool = False) -> Optional[KnowledgeDocument]:
+        query = self.db.query(KnowledgeDocument).filter(KnowledgeDocument.id == doc_id)
+        return (query.populate_existing().with_for_update() if for_update else query).first()
 
     def find_duplicate_by_hash(
         self,
@@ -57,6 +63,25 @@ class KnowledgeDocumentRepository:
         if exclude_doc_id is not None:
             query = query.filter(KnowledgeDocument.id != exclude_doc_id)
         return query.first()
+
+    def lock_project_upload(self, *, project_id: int) -> None:
+        """同项目的上传串行登记，避免并发请求都认为文件还不存在。"""
+        self.db.query(Project.id).filter(Project.id == project_id).with_for_update().one()
+
+    def list_uploads_by_hash(self, *, project_id: int, doc_type: str, content_hash: str) -> list[KnowledgeDocument]:
+        """在上传登记事务内查询原文件相同的同类文档。"""
+        return (
+            self.db.query(KnowledgeDocument)
+            .options(defer(KnowledgeDocument.content))
+            .filter(
+                KnowledgeDocument.project_id == project_id,
+                KnowledgeDocument.doc_type == doc_type,
+                KnowledgeDocument.content_hash == content_hash,
+            )
+            .order_by((KnowledgeDocument.parse_status == "success").desc(), KnowledgeDocument.id.desc())
+            .with_for_update()
+            .all()
+        )
 
     def find_latest_by_identity(
         self,
@@ -90,7 +115,12 @@ class KnowledgeDocumentRepository:
             .first()
         )
 
-    def get_min_display_order(self, *, project_id: int) -> float | None:
+    def get_min_display_order(self, *, project_id: int, for_update: bool = False) -> float | None:
+        if for_update:
+            row = (self.db.query(KnowledgeDocument.display_order)
+                   .filter(KnowledgeDocument.project_id == project_id, KnowledgeDocument.display_order.isnot(None))
+                   .order_by(KnowledgeDocument.display_order.asc()).with_for_update().first())
+            return row[0] if row is not None else None
         return (
             self.db.query(func.min(KnowledgeDocument.display_order))
             .filter(KnowledgeDocument.project_id == project_id)
@@ -187,7 +217,8 @@ class KnowledgeDocumentRepository:
                 KnowledgeDocument.doc_type == doc_type,
                 KnowledgeDocument.project_id == project_id,
             )
-            .order_by(KnowledgeDocument.created_at.asc())
+            .order_by(KnowledgeDocument.created_at.asc(), KnowledgeDocument.id.asc())
+            .with_for_update()
             .all()
         )
 

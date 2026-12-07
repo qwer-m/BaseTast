@@ -1,4 +1,5 @@
 export type RunStatus = 'pending' | 'running' | 'waiting_approval' | 'success' | 'failed' | 'cancelled';
+export const GENERATION_REQUIREMENT_KIND = 'generation_document';
 
 export type AgentRunExecutionLimits = {
   max_requests?: number;
@@ -10,6 +11,7 @@ export type AgentRunExecutionLimits = {
 export type GenerationRunInput = {
   requirement: string;
   requirement_doc_id: number | null;
+  requirement_source_kind?: typeof GENERATION_REQUIREMENT_KIND;
   case_budget: number;
   batch_case_limit: number;
   disable_result_cache?: boolean;
@@ -146,6 +148,7 @@ export type AgentApproval = {
   status: 'pending' | 'approved' | 'rejected';
   request_payload: Record<string, unknown>;
   decision_payload: Record<string, unknown>;
+  previous_answers: Record<string, { approval_id: number; answer: string }>;
   requested_at: string;
   decided_at: string | null;
 };
@@ -169,6 +172,8 @@ export type AgentRunEventPage = {
 
 export type AgentRun = {
   id: number;
+  generation_number: number | null;
+  evaluation_round: number | null;
   run_attempt: number;
   input_hash: string | null;
   logical_task_id: string | null;
@@ -211,19 +216,21 @@ export type RequirementDocumentOption = {
 
 export type RequirementDocumentUpload = {
   success: boolean;
+  duplicate: boolean;
   id: number;
   filename: string;
   parse_status: RequirementDocumentOption['parse_status'];
 };
 
-export type RequirementDocumentParseStatus = {
-  id: number;
-  parse_status: RequirementDocumentOption['parse_status'];
-  parse_error: string | null;
+export type GenerationSourceReadiness = {
+  ready: boolean;
+  error: string | null;
+  warnings: string[];
 };
 
 export type GenerationReuseCandidate = {
   run_id: number;
+  generation_number: number;
   source_filename: string;
   case_count: number;
 };

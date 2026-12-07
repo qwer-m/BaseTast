@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -7,10 +8,12 @@ from sqlalchemy.orm import Session
 from core.authn.auth import get_current_user
 from core.db.database import get_db
 from core.db.model_defs import User
+from modules.agent_platform.run_deletion import RunDeletionConflict
 from modules.domain.knowledge_base import knowledge_base
 from modules.system_components.repositories.project_repository import ProjectRepository
 from modules.knowledge_base_components.document.index_audit import run_index_consistency_audit
 from modules.knowledge_base_components.repositories.knowledge_document_repository import (
+    MARKDOWN_DOC_TYPE,
     KnowledgeDocumentRepository,
 )
 from modules.orchestration.background_task_governance import (
@@ -112,6 +115,9 @@ async def upload_knowledge(
     project = ProjectRepository(db).get_owned_project(project_id=project_id, user_id=current_user.id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+
+    if doc_type == MARKDOWN_DOC_TYPE and Path(file.filename or "").suffix.lower() != ".md":
+        raise HTTPException(status_code=400, detail="请选择 .md 文件上传。")
 
     enqueue_result = await knowledge_base.enqueue_document_for_offline_parse(
         file=file,
@@ -297,16 +303,20 @@ def delete_knowledge(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """删除知识库文档并清理关联关系。"""
+    """删除知识库文档并清理关联运行。"""
     doc = _get_owned_doc(doc_id, current_user.id, db)
     if not doc:
         raise HTTPException(status_code=404, detail="Knowledge document not found")
 
-    success = knowledge_base.delete_document(doc.id, db)
-    if not success:
+    try:
+        run_ids = knowledge_base.delete_document(doc.id, db, project_id=doc.project_id, user_id=current_user.id)
+    except RunDeletionConflict as error:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if run_ids is None:
         raise HTTPException(status_code=404, detail="Knowledge document not found")
 
-    return {"success": True}
+    return {"success": True, "deleted_run_ids": run_ids}
 
 @router.post("/knowledge/update-relation")
 def update_knowledge_relation(

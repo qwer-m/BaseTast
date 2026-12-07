@@ -7,7 +7,7 @@ import {
 } from './state/evaluationFeedbackService';
 import type { EvaluationFeedbackRecord, FeedbackConfirmation } from './state/evaluationFeedbackService';
 
-type Props = { projectId: number; sourceRunId: number; evaluationRunId: number };
+type Props = { projectId: number; sourceRunId: number; generationNumber: number; evaluationRunId: number };
 
 const categoryLabels: Record<string, string> = {
   missing_points: '生成遗漏',
@@ -58,8 +58,8 @@ function FeedbackRecord({ record, evaluationRunId, busy, onConfirm, onDismiss }:
       </div>
       <p className="small mb-1">原始差异：{record.content.difference_text}</p>
       <p className="small text-muted mb-2">
-        生成 Run #{record.content.source_run_id} · 评测 Run #{record.content.evaluation_run_id}
-        {record.content.evaluation_run_id === evaluationRunId ? '（当前报告）' : '（历史评测）'}
+        {record.evaluation_round ? `第 ${record.evaluation_round} 轮评测 · ` : ''}
+        {record.content.evaluation_run_id === evaluationRunId ? '当前报告' : '历史评测'}
       </p>
       <details className="small mb-3">
         <summary>查看依据与输入版本</summary>
@@ -139,7 +139,7 @@ function FeedbackRecord({ record, evaluationRunId, busy, onConfirm, onDismiss }:
   );
 }
 
-export function TestCaseFeedbackPanel({ projectId, sourceRunId, evaluationRunId }: Props) {
+export function TestCaseFeedbackPanel({ projectId, sourceRunId, generationNumber, evaluationRunId }: Props) {
   const [records, setRecords] = useState<EvaluationFeedbackRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [savingId, setSavingId] = useState<number | null>(null);
@@ -186,7 +186,7 @@ export function TestCaseFeedbackPanel({ projectId, sourceRunId, evaluationRunId 
     try {
       const saved = await operation();
       if (!alive.current) return;
-      setRecords((current) => current.map((item) => item.id === saved.id ? saved : item));
+      setRecords((current) => current.map((item) => item.id === saved.id ? { ...saved, evaluation_round: item.evaluation_round } : item));
       setMessage(saved.status === 'active' ? '反馈已确认，仅在当前项目中复用。' : '反馈已停止采用。');
     } catch (reason) {
       if (alive.current) setError(reason instanceof Error ? reason.message : String(reason));
@@ -202,7 +202,7 @@ export function TestCaseFeedbackPanel({ projectId, sourceRunId, evaluationRunId 
         <h6 id="project-feedback-heading" className="mb-0">项目反馈与长期记忆</h6>
         <Button size="sm" variant="outline-secondary" disabled={loading || savingId !== null} onClick={() => void reload()}>刷新反馈</Button>
       </div>
-      <p className="small text-muted">以下记录绑定生成 Run #{sourceRunId}，包含其历史评测。待确认记录不会进入检索，已确认反馈仅供项目 #{projectId} 复用。</p>
+      <p className="small text-muted">以下记录绑定生成 Run #{generationNumber}，包含其历史评测。待确认记录不会进入检索，已确认反馈仅供项目 #{projectId} 复用。</p>
       {loading && <p className="small" role="status"><Spinner size="sm" animation="border" aria-hidden="true" /> 正在加载项目反馈…</p>}
       {savingId !== null && <p className="small" role="status">正在保存反馈…</p>}
       {error && <Alert variant="danger" role="alert">{error}</Alert>}

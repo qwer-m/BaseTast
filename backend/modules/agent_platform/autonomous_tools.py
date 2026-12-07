@@ -106,6 +106,7 @@ class AutonomousToolLoop:
         max_tool_calls: int,
         action_context: Any = None,
         budget_snapshot: Callable[[], dict[str, Any]] | None = None,
+        assemble_submission: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         if not terminal_tool_names or any(not name.strip() for name in terminal_tool_names):
             raise ValueError("自主工具循环必须声明有效的提交工具")
@@ -113,6 +114,7 @@ class AutonomousToolLoop:
             raise ValueError("自主工具循环调用预算必须大于零")
         self._terminal_names = frozenset(terminal_tool_names)
         self._validate = validate_submission
+        self._assemble = assemble_submission
         self._recoverable_errors = recoverable_errors
         self._max_tool_calls = max_tool_calls
         self._events: list[dict[str, Any]] = []
@@ -267,6 +269,9 @@ class AutonomousToolLoop:
                     raw_output = json.loads(result) if isinstance(result, str) else result
                     if not isinstance(raw_output, dict):
                         raise TypeError("提交工具必须返回结构化对象")
+                    if self._assemble is not None:
+                        # 合并同一会话通过校验的分项，终止回执仍包含可完整复验的候选。
+                        raw_output = self._assemble(deepcopy(raw_output))
                     normalized = self._validate(deepcopy(raw_output))
                     if not isinstance(normalized, dict):
                         raise TypeError("提交验收函数必须返回结构化对象")
@@ -349,7 +354,7 @@ class AutonomousToolLoop:
                 return json.dumps({
                     "status": "rejected",
                     "feedback": feedback,
-                    "instruction": "本次候选尚未通过验收，请根据原始事实和校验差异修正后重新提交；反馈没有列出的内容仍需核对。",
+                    "instruction": "根据原始事实和反馈修正。反馈明确要求只补交指定项时，仅提交这些项；否则重新提交完整候选。",
                 }, ensure_ascii=False, separators=(",", ":"))
 
         wrapped = copy(tool)

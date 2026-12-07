@@ -20,6 +20,24 @@ class AgentArtifactBlob(Base):
     created_at = Column(DateTime, nullable=False, default=db_utc_now)
 
 
+class TestPointComparisonReceipt(Base):
+    """独立测试点核对的原始回执，每次完成新增一条。"""
+
+    __tablename__ = "evaluation_test_point_receipts"
+    __table_args__ = (
+        Index("ix_eval_point_receipt_scope", "user_id", "project_id", "run_id", "requirement_doc_id", "id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    run_id = Column(Integer, ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False)
+    requirement_doc_id = Column(Integer, nullable=False)
+    payload = Column(JSON, nullable=False)
+    payload_hash = Column(String(64), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=db_utc_now)
+
+
 class AgentJournalBranch(Base):
     __tablename__ = "agent_journal_branches"
     id = Column(String(36), primary_key=True)

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { getAgentRun, getAgentRunSummary } from '../../agent-platform/agentApi';
 import { getErrorText } from '../../../utils/api';
-import { evaluateTestCasesRequest, readTestEvaluationArtifact } from './evaluationService';
+import { evaluateTestCasesRequest, waitForEvaluation } from './evaluationService';
 import type { EvaluationSource } from './types';
 
 type Draft = { text: string; file: File | null; baseline: string };
@@ -25,9 +24,7 @@ async function draftStore(key: string, value?: Draft | null): Promise<Draft | nu
   } finally { db.close(); }
 }
 
-const delay = () => new Promise(resolve => window.setTimeout(resolve, 2000));
-
-export function useEvaluationActions(source: EvaluationSource | null, onLog: (message: string) => void) {
+export function useEvaluationActions(source: EvaluationSource | null, onLog: (message: string) => void, refreshSource: () => void) {
   const initial = source?.evaluation;
   const [artifact, setArtifact] = useState(initial);
   const [draft, setDraft] = useState<Draft>({
@@ -37,7 +34,7 @@ export function useEvaluationActions(source: EvaluationSource | null, onLog: (me
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [evaluationId, setEvaluationId] = useState<number | null>(null);
+  const [evaluationRound, setEvaluationRound] = useState<number | null>(null);
   const live = useRef(true);
   const edited = useRef(false);
   const submitting = useRef(false);
@@ -50,10 +47,15 @@ export function useEvaluationActions(source: EvaluationSource | null, onLog: (me
     if (!draftKey) return;
     let active = true;
     draftStore(draftKey).then(stored => {
-      if (active && stored && !edited.current) { setDraft(stored); setDirty(true); }
+      if (active && stored && !edited.current) {
+        const { text, file, baseline } = stored;
+        setDraft({ text, file, baseline });
+        setDirty(file != null || text !== (initial?.reference_content ?? '')
+          || baseline !== (initial?.evaluation.requirement_baseline.groups.map(group => group.point).join('\n') ?? ''));
+      }
     }).catch(() => {});
     return () => { active = false; };
-  }, [draftKey]);
+  }, [draftKey, initial]);
 
   function edit(update: Partial<Draft>) {
     edited.current = true;
@@ -64,11 +66,12 @@ export function useEvaluationActions(source: EvaluationSource | null, onLog: (me
     if (draftKey) void draftStore(draftKey, next).catch(() => {});
   }
   async function evaluate() {
-    if (!source || submitting.current || (!draft.file && !draft.text.trim())) return;
+    if (!source || submitting.current) return;
     submitting.current = true;
     setBusy(true);
     setError('');
-    setEvaluationId(null);
+    setEvaluationRound(null);
+    let started = false;
     try {
       const form = new FormData();
       form.append('project_id', String(source.project_id));
@@ -78,36 +81,29 @@ export function useEvaluationActions(source: EvaluationSource | null, onLog: (me
       if (draft.file) form.append('file', draft.file);
       else form.append('reference_content', draft.text.trim());
       const { run } = await evaluateTestCasesRequest(form);
-      onLog(`生成 Run #${source.run_id} 已启动用例质量评测 #${run.id}`);
+      started = true;
+      onLog(`生成 Run #${source.generation_number} 已启动第 ${run.evaluation_round} 轮评测`);
       if (!live.current) return;
-      setEvaluationId(run.id);
-      for (let attempt = 0; attempt < 600; attempt++) {
-        await delay();
-        if (!live.current) return;
-        const { run: status } = await getAgentRunSummary(run.id);
-        if (!live.current) return;
-        if (status.project_id !== source.project_id) throw new Error('评测项目不匹配');
-        if (['failed', 'cancelled'].includes(status.status)) throw new Error(status.error_message || '评测运行已终止');
-        if (status.status !== 'success') continue;
-        const { run: completed } = await getAgentRun(run.id);
-        if (!live.current) return;
-        const result = readTestEvaluationArtifact(completed, source.run_id, run.id);
-        if (!result) throw new Error('评测运行缺少用例质量报告');
-        if (draftKey) void draftStore(draftKey, null).catch(() => {});
-        setArtifact(result);
-        setDirty(false);
-        setDraft({ text: result.reference_content, file: null,
-          baseline: result.evaluation.requirement_baseline.groups.map(group => group.point).join('\n') });
-        onLog(`用例质量评测 #${run.id} 已完成`);
-        return;
-      }
-      throw new Error(`等待评测 #${run.id} 超时，请稍后重新载入生成 Run 查看结果`);
+      setEvaluationRound(run.evaluation_round);
+      const result = await waitForEvaluation(source.project_id, source.run_id, run.id, () => live.current);
+      if (!live.current || !result) return;
+      if (draftKey) void draftStore(draftKey, null).catch(() => {});
+      loadArtifact(result);
+      onLog(`生成 Run #${source.generation_number} 第 ${result.evaluation_round} 轮评测已完成`);
     } catch (reason) {
       if (live.current) setError(getErrorText(reason));
     } finally {
       submitting.current = false;
       if (live.current) setBusy(false);
+      if (live.current && started) refreshSource();
     }
   }
-  return { draft, edit, artifact: dirty ? null : artifact, busy, error, evaluationId, evaluate };
+  function loadArtifact(result: NonNullable<EvaluationSource['evaluation']>) {
+    setArtifact(result);
+    setDirty(false);
+    setDraft({ text: result.reference_content, file: null,
+      baseline: result.evaluation.requirement_baseline.groups.map(group => group.point).join('\n') });
+  }
+
+  return { draft, edit, artifact: dirty ? null : artifact, busy, error, evaluationRound, evaluate };
 }

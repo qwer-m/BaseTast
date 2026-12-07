@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 
 
 SOURCE_ARTIFACT_KEY = "requirement_source"
+GENERATION_DOCUMENT_KIND = "generation_document"
+KNOWLEDGE_DOCUMENT_KIND = "knowledge_document"
+DOCUMENT_SOURCE_KINDS = {KNOWLEDGE_DOCUMENT_KIND, GENERATION_DOCUMENT_KIND}
 _SOURCE_PATHS = (
     ("run_context", "artifacts", SOURCE_ARTIFACT_KEY),
     ("run_context", "artifacts", "requirement_evidence", "source"),
@@ -43,19 +46,24 @@ class SourceSnapshot:
     doc_type: str = "inline_requirement"
 
     def __post_init__(self) -> None:
-        if self.kind not in {"knowledge_document", "inline"}:
+        if self.kind not in {*DOCUMENT_SOURCE_KINDS, "inline"}:
             raise ValueError("需求来源类型无效")
         if len(self.content_hash) != 64 or any(char not in "0123456789abcdef" for char in self.content_hash):
             raise ValueError("需求来源缺少有效的 SHA256 指纹")
-        if self.kind == "knowledge_document" and (type(self.document_id) is not int or self.document_id < 1):
+        if self.kind in DOCUMENT_SOURCE_KINDS and (type(self.document_id) is not int or self.document_id < 1):
             raise ValueError("需求来源缺少有效文档编号")
         if self.kind == "inline" and self.document_id is not None:
             raise ValueError("直接输入的需求不能绑定文档编号")
 
     @property
     def key(self) -> str:
-        prefix = "document" if self.kind == "knowledge_document" else "requirement"
+        prefix = {KNOWLEDGE_DOCUMENT_KIND: "document",
+                  GENERATION_DOCUMENT_KIND: f"generation-document:{self.document_id}"}.get(self.kind, "requirement")
         return f"{prefix}-sha256:{self.content_hash}"
+
+    @property
+    def generation_scope(self) -> str:
+        return document_generation_scope(self.kind, self.document_id) if self.document_id is not None else self.key
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,13 +79,13 @@ class SourceSnapshot:
         )
 
     @classmethod
-    def from_document(cls, document: Any) -> SourceSnapshot:
+    def from_document(cls, document: Any, *, kind: str = KNOWLEDGE_DOCUMENT_KIND) -> SourceSnapshot:
         if document.doc_type not in cls.DOCUMENT_TYPES:
             raise ValueError("文档类型不允许作为需求来源")
         if document.parse_status != "success":
             raise ValueError("需求文档尚未解析成功")
         return cls(
-            kind="knowledge_document", document_id=int(document.id),
+            kind=kind, document_id=int(document.id),
             content_hash=str(document.content_hash or "").strip().lower(),
             filename=str(document.filename or ""), doc_type=str(document.doc_type),
         )
@@ -88,6 +96,10 @@ class SourceSnapshot:
         if not content:
             raise ValueError("需求正文不能为空")
         return cls(kind="inline", content_hash=hashlib.sha256(content.encode("utf-8")).hexdigest())
+
+
+def document_generation_scope(kind: str, document_id: int) -> str:
+    return f"{kind}:{document_id}"
 
 
 def historical_source_snapshot(input_payload: dict[str, Any], *candidates: Any) -> SourceSnapshot | None:

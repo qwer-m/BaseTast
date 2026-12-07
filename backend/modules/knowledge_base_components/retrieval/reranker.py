@@ -1,78 +1,35 @@
-"""
-轻量级重排模块（RAG 第二阶段检索治理）。
-
-策略：
-1. 向量分数作为主导分。
-2. 启发式 bonus 仅做小幅微调，避免盖过向量相关性。
-3. 输出 base/bonus/final 便于 debug 观测权重是否合理。
-"""
+"""用同段共现的查询词和已有召回分对候选原文重排。"""
 
 from __future__ import annotations
 
-import re
+from collections import Counter, defaultdict
+from math import fsum, log1p, sqrt
 from typing import Callable
 
-
-def _extract_keywords(question: str, limit: int = 10) -> list[str]:
-    """提取问题中的关键词，用于轻量命中加分。"""
-    tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z][A-Za-z0-9_\-]{1,}|\d{2,}", question or "")
-    seen: set[str] = set()
-    keywords: list[str] = []
-    for token in tokens:
-        key = token.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        keywords.append(token)
-        if len(keywords) >= limit:
-            break
-    return keywords
+from modules.knowledge_base_components.query.query_rewriter import lexical_terms, matched_phrases
 
 
-def _length_bonus(text: str) -> float:
-    """
-    长度微调：弱化过短/过长噪音，不让该项主导排序。
-
-    注意：
-    - 这里权重显著低于向量分数，仅用于轻微偏置。
-    """
-    length = len((text or "").strip())
-    if length < 20:
-        return -0.08
-    if length < 80:
-        return -0.02
-    if 80 <= length <= 1200:
-        return 0.02
-    if length <= 2500:
-        return 0.005
-    return -0.03
+_WINDOW_CHARS = 160
 
 
-def _keyword_overlap_bonus(question_keywords: list[str], chunk_text: str) -> float:
-    """按关键词命中比例做小幅加分。"""
-    if not question_keywords:
-        return 0.0
-    text = (chunk_text or "").lower()
-    hit = 0
-    for kw in question_keywords:
-        if kw.lower() in text:
-            hit += 1
-    ratio = hit / max(1, len(question_keywords))
-    return min(0.04, ratio * 0.05)
+def _window_support(chunks, windows, question):
+    """一篇文档只计一次词频，以加权覆盖度衡量每个局部原文窗口。"""
+    terms = set(lexical_terms(question))
+    document_terms = defaultdict(set)
+    matches = []
+    for chunk, chunk_windows in zip(chunks, windows):
+        hits = [terms.intersection(tokens) for _, _, tokens in chunk_windows]
+        matches.append(hits)
+        document_id = str(chunk.get("doc_id") or chunk.get("filename") or chunk.get("chunk_id"))
+        document_terms[document_id].update(*hits)
 
-
-def _score_components(chunk: dict, question_keywords: list[str]) -> tuple[float, float, float]:
-    """返回重排分三元组：base_score, bonus_score, final_score。"""
-    base_score = float(chunk.get("score") or 0.0)
-
-    bonus_score = 0.0
-    bonus_score += _length_bonus(str(chunk.get("chunk_text") or ""))
-    bonus_score += _keyword_overlap_bonus(question_keywords, str(chunk.get("chunk_text") or ""))
-    bonus_score += 0.015 if chunk.get("query_source") == "original" else 0.0
-    bonus_score += 0.005 if chunk.get("chunk_source") == "summary" else 0.0
-
-    final_score = base_score + bonus_score
-    return base_score, bonus_score, final_score
+    frequency = Counter(term for present in document_terms.values() for term in present)
+    size = len(document_terms)
+    idf = {term: log1p((size - count + 0.5) / (count + 0.5)) for term, count in frequency.items()}
+    weights = [[fsum(idf[term] for term in hit) for hit in row] for row in matches]
+    norm = sqrt(max(max(row) for row in weights) * fsum(idf.values()))
+    return [[(weight / norm if norm else 0.0, hit) for weight, hit in zip(weight_row, hit_row)]
+            for weight_row, hit_row in zip(weights, matches)]
 
 
 def rerank_chunks(
@@ -80,6 +37,9 @@ def rerank_chunks(
     question: str,
     top_k: int,
     external_reranker: Callable[[list[dict], str, int], list[dict]] | None = None,
+    *,
+    upstream_change: str = "",
+    downstream_question: str = "",
 ) -> list[dict]:
     """
     对召回结果进行重排。
@@ -102,16 +62,47 @@ def rerank_chunks(
             # 外部重排失败时回退到内置规则，确保主链路可用。
             pass
 
-    keywords = _extract_keywords(question, limit=10)
-    scored: list[dict] = []
+    stride = _WINDOW_CHARS // 2
+    windows = []
     for chunk in chunks:
+        body = str(chunk.get("chunk_text") or "")
+        row = []
+        for start in range(0, max(1, len(body) - stride), stride):
+            passage = body[start:start + _WINDOW_CHARS]
+            row.append((start, passage, lexical_terms(passage)))
+        windows.append(row)
+
+    subject = upstream_change or question
+    upstream = _window_support(chunks, windows, subject)
+    downstream = _window_support(chunks, windows, downstream_question) if downstream_question else None
+    has_lexical_evidence = any(score for row in upstream for score, _ in row) or (
+        downstream is not None and any(score for row in downstream for score, _ in row)
+    )
+    scored = []
+    for i, chunk in enumerate(chunks):
+        scores = [score for score, _ in upstream[i]]
+        if downstream is not None:
+            # 同一窗口同时谈及变更对象与下游规则时加权。只写下游规则的独立规范仍能凭自身证据入选。
+            scores = [(focus + sqrt(source * focus)) / 2 for source, (focus, _) in zip(scores, downstream[i])]
+        best = max(range(len(scores)), key=scores.__getitem__)
+        start, passage, _ = windows[i][best]
+        source, hits = upstream[i][best]
         item = dict(chunk)
-        base_score, bonus_score, final_score = _score_components(item, keywords)
-
+        item["passage_span"] = (start, start + len(passage))
+        item["passage_support"] = round(scores[best], 6)
+        if downstream is not None:
+            focus, focus_hits = downstream[i][best]
+            item["upstream_support"] = round(source, 6)
+            item["upstream_hit_terms"] = matched_phrases(subject, passage, hits)
+            item["downstream_support"] = round(focus, 6)
+            item["downstream_hit_terms"] = matched_phrases(downstream_question, passage, focus_hits)
+            hits = hits | focus_hits
+        item["passage_hit_terms"] = matched_phrases(question, passage, hits)
+        base_score = float(chunk.get("score") or 0.0)
+        final_score = (base_score + 4 * scores[best]) / 5 if has_lexical_evidence else base_score
         item["base_score"] = base_score
-        item["bonus_score"] = bonus_score
+        item["bonus_score"] = final_score - base_score
         item["final_score"] = final_score
-
         scored.append(item)
 
     scored.sort(key=lambda x: float(x.get("final_score") or 0.0), reverse=True)

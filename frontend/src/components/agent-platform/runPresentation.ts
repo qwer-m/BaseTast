@@ -101,6 +101,12 @@ export function executionName(run: AgentRun | null, collection: 'agents' | 'tool
   return stringValue(snapshots(run, collection).find((item) => item.key === key)?.name) || key;
 }
 
+export function executionAgentHasTool(run: AgentRun, agentKey: string, toolKey: string) {
+  const agent = snapshots(run, 'agents').find((item) => item.key === agentKey);
+  const keys = objectValue(agent?.runtime_config).tool_keys;
+  return Array.isArray(keys) && keys.includes(toolKey);
+}
+
 export function actualModelDisplay(node: AgentNodeRun, agent: ExecutionAgent | undefined) {
   const model = objectValue(node.sdk_state.model);
   const recorded = stringValue(model.name);

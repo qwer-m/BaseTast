@@ -19,6 +19,7 @@ def enqueue_parse_document_task(
     file_path: str,
     force: bool = False,
     user_id: Optional[int] = None,
+    task_id: Optional[str] = None,
 ) -> TaskDispatchResult:
     """Dispatch parse task without exposing Celery details to callers."""
     return submit_background_task(
@@ -30,4 +31,5 @@ def enqueue_parse_document_task(
             "user_id": user_id,
         },
         business_id=doc_id,
+        **({"task_id": task_id} if task_id is not None else {}),
     )

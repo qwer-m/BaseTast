@@ -55,11 +55,11 @@ def test_current_input_contract_accepts_real_source_without_removed_execution_op
             validate(payload, GENERATION_INPUT_SCHEMA)
 
 
-def test_registry_exposes_current_two_agents_and_ten_direct_state_actions():
+def test_registry_exposes_current_generation_agents_and_state_actions():
     assert {item["agent_key"] for item in BUILTIN_AGENT_SPECS} == {
         "test_generation_coordinator", "test_generation_reviewer",
     }
-    assert len(BUILTIN_TOOL_SPECS) == 10
+    assert len(BUILTIN_TOOL_SPECS) == 11
     for item in BUILTIN_TOOL_SPECS:
         assert tool_registry.is_state_only(item["handler_key"])
         assert tool_registry.resolve(item["handler_key"])

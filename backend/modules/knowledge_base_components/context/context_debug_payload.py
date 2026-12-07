@@ -146,7 +146,7 @@ def build_success_payload(
                 limit=max(int(limit), int(retrieval_tuning.get("rerank_top_n") or limit)),
             ),
             "diverse_chunks": build_final_chunk_debug(diverse_candidates),
-            "final_chunks": build_final_chunk_debug(selected_chunks),
+            "final_chunks": build_final_chunk_debug(selected_chunks, full_text=True),
             "doc_hit_stats": doc_hit_stats,
             "dominance_warning": dominance_warning,
             "multi_doc_hint": multi_doc_hint,

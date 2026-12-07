@@ -11,18 +11,21 @@ import {
   getAgentRunSummary,
   getAgentRuns,
   getGenerationReuseCandidate,
-  getRequirementDocumentParseStatus,
+  getGenerationSourceReadiness,
   listRequirementDocuments,
+  removeRequirementDocument,
   resetAgentRunAttempt,
   retryAgentRun,
   uploadRequirementDocument,
 } from './agentApi';
 import { rememberRequirement } from './requirementSelection';
+import { GENERATION_REQUIREMENT_KIND } from './types';
 import type {
   AgentCatalog,
   AgentRun,
   GenerationRunInput,
   GenerationReuseCandidate,
+  GenerationSourceReadiness,
   RequirementDocumentOption,
 } from './types';
 import {
@@ -34,25 +37,8 @@ import {
 const TEST_GENERATION_WORKFLOW_KEY = 'test_generation';
 const ACTIVE_RUN_STATUSES: AgentRun['status'][] = ['pending', 'running', 'waiting_approval'];
 
-type WorkspaceRead = 'workspace' | 'documentList' | 'documentStatus' | 'activeRun'
+type WorkspaceRead = 'workspace' | 'activeRun'
   | 'runDetail' | 'runSummary';
-
-function latestRequirementDocumentId(documents: RequirementDocumentOption[]): number | null {
-  return documents.reduce<number | null>(
-    (latest, document) => latest === null || document.id > latest ? document.id : latest,
-    null,
-  );
-}
-
-function mergeSelectedDocument(
-  documents: RequirementDocumentOption[],
-  currentDocuments: RequirementDocumentOption[],
-  selectedId: number | null,
-): RequirementDocumentOption[] {
-  if (!selectedId || documents.some((document) => document.id === selectedId)) return documents;
-  const selected = currentDocuments.find((document) => document.id === selectedId);
-  return selected ? [...documents, selected] : documents;
-}
 
 type Options = {
   projectId: number | null;
@@ -64,6 +50,11 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
   const [activeRun, setActiveRun] = useState<AgentRun | null>(null);
   const [requirementDocuments, setRequirementDocuments] = useState<RequirementDocumentOption[]>([]);
   const [requirementDocId, setRequirementDocId] = useState<number | null>(null);
+  const [checkedSource, setCheckedSource] = useState<{
+    documentId: number;
+    scope: WorkspaceRequestScope;
+    readiness: GenerationSourceReadiness;
+  } | null>(null);
   const [caseBudget, setCaseBudget] = useState(20);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -79,7 +70,6 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
   const workspaceRequestRef = useRef(0);
   const documentRequestRef = useRef(0);
   const selectionRevisionRef = useRef(0);
-  const requirementDocIdRef = useRef(requirementDocId);
   const activeRunRef = useRef(activeRun);
   const runVersionRef = useRef(0);
   const runRequestRef = useRef(0);
@@ -115,11 +105,9 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
   }, []);
 
   const selectRequirementDocument = useCallback((documentId: number | null) => {
-    if (requirementDocIdRef.current !== documentId) setReadError('documentStatus', null);
-    requirementDocIdRef.current = documentId;
     setRequirementDocId(documentId);
     if (projectId && documentId) rememberRequirement(projectId, documentId);
-  }, [projectId, setReadError]);
+  }, [projectId]);
 
   const commitRun = useCallback((scope: WorkspaceRequestScope, run: AgentRun | null) => {
     if (!isCurrentScope(scope) || (run && run.project_id !== scope.projectId)) return false;
@@ -166,27 +154,6 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
     ) ?? null,
     [catalog.workflows],
   );
-
-  const refreshRequirementDocuments = useCallback(async () => {
-    const scope = captureScope();
-    if (!scope.projectId) return;
-    const requestId = ++documentRequestRef.current;
-    try {
-      const response = await listRequirementDocuments(scope.projectId);
-      if (!isCurrentScope(scope) || requestId !== documentRequestRef.current) return;
-      setReadError('documentList', null);
-      setRequirementDocuments((current) => mergeSelectedDocument(
-        response,
-        current,
-        requirementDocIdRef.current,
-      ));
-      return response;
-    } catch (reason) {
-      if (isCurrentScope(scope) && requestId === documentRequestRef.current) {
-        setReadError('documentList', reason);
-      }
-    }
-  }, [captureScope, isCurrentScope, setReadError]);
 
   const openRun = useCallback(async (scope: WorkspaceRequestScope, runId: number) => {
     if (!isCurrentScope(scope)) return null;
@@ -253,13 +220,8 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
         setRequirementDocuments(documentResponse);
       }
       commitRun(scope, restoredRun);
-      const restoredDocumentId = Number(restoredRun?.input_payload.requirement_doc_id);
       if (selectionRevision === selectionRevisionRef.current) {
-        selectRequirementDocument(
-          restoredRun && Number.isInteger(restoredDocumentId) && restoredDocumentId > 0
-            ? restoredDocumentId
-            : latestRequirementDocumentId(documentResponse),
-        );
+        selectRequirementDocument(documentResponse[0]?.id ?? null);
       }
       const restoredCaseBudget = Number(restoredRun?.input_payload.case_budget);
       if (restoredRun && Number.isInteger(restoredCaseBudget) && restoredCaseBudget > 0) {
@@ -287,51 +249,29 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
   const selectedParseStatus = requirementDocuments.find(
     (document) => document.id === requirementDocId,
   )?.parse_status;
+  const sourceReadiness = !uploading && selectedParseStatus === 'success'
+    && checkedSource?.documentId === requirementDocId && isCurrentScope(checkedSource.scope)
+    ? checkedSource.readiness : null;
 
   useEffect(() => {
-    if (!projectId || uploading || !requirementDocId || !selectedParseStatus
-      || !['pending', 'parsing'].includes(selectedParseStatus)) return;
-    const documentId = requirementDocId;
+    if (!projectId || uploading || !requirementDocId || selectedParseStatus !== 'success') return;
     const scope = captureScope({ selection: true });
     let stopped = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      if (stopped || !isCurrentScope(scope)) return;
-      const requestId = ++documentRequestRef.current;
-      let keepPolling = true;
-      try {
-        const response = await getRequirementDocumentParseStatus(documentId);
-        if (stopped || !isCurrentScope(scope)
-          || requirementDocIdRef.current !== documentId
-          || requestId !== documentRequestRef.current) return;
-        setReadError('documentStatus', null);
-        setRequirementDocuments((current) => current.map((document) =>
-          document.id === documentId
-            ? { ...document, parse_status: response.parse_status, parse_error: response.parse_error }
-            : document,
-        ));
-        keepPolling = ['pending', 'parsing'].includes(response.parse_status);
-        if (!keepPolling) {
-          void refreshRequirementDocuments();
-        }
-      } catch (reason) {
-        if (!stopped && isCurrentScope(scope) && requirementDocIdRef.current === documentId
-          && requestId === documentRequestRef.current) {
-          setReadError('documentStatus', reason);
-        }
-      } finally {
-        if (keepPolling && !stopped && isCurrentScope(scope)
-          && requirementDocIdRef.current === documentId) {
-          timer = window.setTimeout(() => void poll(), 2000);
-        }
+    void getGenerationSourceReadiness(projectId, requirementDocId).then((readiness) => {
+      if (!stopped && isCurrentScope(scope)) {
+        setCheckedSource({ documentId: requirementDocId, scope, readiness });
       }
-    };
-    timer = window.setTimeout(() => void poll(), 2000);
-    return () => {
-      stopped = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [captureScope, isCurrentScope, projectId, refreshRequirementDocuments, requirementDocId, selectedParseStatus, setReadError, uploading]);
+    }).catch((reason) => {
+      if (!stopped && isCurrentScope(scope)) {
+        setCheckedSource({
+          documentId: requirementDocId,
+          scope,
+          readiness: { ready: false, error: getApiRequestErrorText(reason), warnings: [] },
+        });
+      }
+    });
+    return () => { stopped = true; };
+  }, [captureScope, isCurrentScope, projectId, requirementDocId, selectedParseStatus, uploading]);
 
   useEffect(() => {
     if (!activeRun || activeRun.project_id !== projectId
@@ -402,6 +342,7 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
       input_payload: {
         requirement: '',
         requirement_doc_id: requirementDocId,
+        requirement_source_kind: GENERATION_REQUIREMENT_KIND,
         case_budget: Math.max(1, Math.min(200, Number(caseBudget) || 20)),
         batch_case_limit: 20,
         ...(disableResultCache ? { disable_result_cache: true } : {}),
@@ -409,24 +350,24 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
     });
     if (!commitRun(scope, response.run)) return;
     onLog(response.status === 'already_active'
-      ? `已恢复正在执行的 Run #${response.run.id}`
-      : disableResultCache ? '已开始重新生成，成功后将替换同源结果' : '已开始本次 Agent 生成');
+      ? '已恢复正在执行的生成任务'
+      : disableResultCache ? '已开始重新生成，完整交付后将分配下一编号' : '已开始本次 Agent 生成');
     await openRun(scope, response.run.id);
   };
 
   const runWorkflow = async () => {
     if (submissionRef.current && isCurrentScope(submissionRef.current)) return;
-    if (activeRun && ACTIVE_RUN_STATUSES.includes(activeRun.status)) {
-      setError(`已有 Run #${activeRun.id} 正在等待或执行，请先等待完成或取消该运行。`);
+    if (activeRun && activeRun.input_payload.requirement_doc_id === requirementDocId
+      && ACTIVE_RUN_STATUSES.includes(activeRun.status)) {
+      setError('当前已有生成任务正在等待或执行，请先等待完成或取消该运行。');
       return;
     }
     if (!projectId || !selectedWorkflow || !requirementDocId) {
       setError('请先上传需求文档，并等待解析完成。');
       return;
     }
-    const selectedDocument = requirementDocuments.find((document) => document.id === requirementDocId);
-    if (selectedDocument && selectedDocument.parse_status !== 'success') {
-      setError('需求文档尚未解析成功，请等待解析完成后再启动生成。');
+    if (!sourceReadiness?.ready) {
+      setError(sourceReadiness?.error ?? '请等待需求文档的页面资产校验完成。');
       return;
     }
     const scope = captureScope({ run: true, selection: true });
@@ -462,7 +403,7 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
     try {
       const run = await openRun(scope, candidate.run_id);
       if (!run || !isCurrentScope(scope)) return;
-      onLog(`已复用 Run #${candidate.run_id} 的 ${candidate.case_count} 条测试用例`);
+      onLog(`已复用生成 Run #${candidate.generation_number} 的 ${candidate.case_count} 条测试用例`);
       setReuseCandidate(null);
     } catch (reason) {
       if (isCurrentScope(scope)) setError(getApiRequestErrorText(reason));
@@ -479,6 +420,7 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
     const sourceDocumentId = Number(sourceRun.input_payload.requirement_doc_id);
     const sourceCaseBudget = Number(sourceRun.input_payload.case_budget);
     if (!Number.isInteger(sourceDocumentId) || sourceDocumentId <= 0
+      || sourceDocumentId !== requirementDocId
       || !Number.isInteger(sourceCaseBudget) || sourceCaseBudget <= 0) {
       setError('原运行缺少有效的需求文档或用例数量，无法继续失败任务。');
       return;
@@ -496,7 +438,7 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
     try {
       const response = await retryAgentRun(sourceRun.id);
       if (!commitRun(scope, response.run)) return;
-      onLog(`已继续 Run #${sourceRun.id} 的未完成任务，新运行为 Run #${response.run.id}，沿用原运行参数`);
+      onLog('已继续未完成的生成任务，沿用原需求和用例数量，完整交付后分配编号');
     } catch (reason) {
       if (isCurrentScope(scope)) setError(getApiRequestErrorText(reason));
     } finally {
@@ -523,6 +465,10 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
 
   const uploadRequirement = async (file: File) => {
     if (!projectId) return;
+    if (!/\.pdf$/i.test(file.name)) {
+      setError('测试生成需要带可提取文字层的 PDF，请转换后上传。');
+      return;
+    }
     selectionRevisionRef.current += 1;
     documentRequestRef.current += 1;
     const scope = captureScope({ selection: true });
@@ -536,21 +482,34 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
       if (!isCurrentScope(scope)) return;
       if (!response.success) throw new Error('需求文档上传失败');
       selectRequirementDocument(response.id);
-      setRequirementDocuments((current) => {
-        const uploaded: RequirementDocumentOption = {
-          id: response.id,
-          filename: response.filename,
-          doc_type: 'requirement',
-          content_preview: '',
-          linked_test_case_count: 0,
-          parse_status: response.parse_status,
-          parse_error: null,
-        };
-        const existingIndex = current.findIndex((document) => document.id === response.id);
-        if (existingIndex < 0) return [...current, uploaded];
-        return current.map((document) => document.id === response.id ? uploaded : document);
-      });
-      onLog(`需求文档“${response.filename}”已上传，正在准备页面资产`);
+      setRequirementDocuments([{
+        id: response.id, filename: response.filename, doc_type: 'requirement', content_preview: '',
+        linked_test_case_count: 0, parse_status: response.parse_status, parse_error: null,
+      }]);
+      onLog(response.duplicate ? `已复用当前需求“${response.filename}”` : `工作台需求“${response.filename}”已解析`);
+    } catch (reason) {
+      if (isCurrentScope(scope)) setError(getApiRequestErrorText(reason));
+    } finally {
+      if (releaseWorkspaceRequest(scope, uploadRequestRef, captureScope())) setUploading(false);
+    }
+  };
+
+  const removeRequirement = async () => {
+    if (!projectId || !requirementDocId || uploading || submitting) return;
+    selectionRevisionRef.current += 1;
+    documentRequestRef.current += 1;
+    const scope = captureScope({ selection: true });
+    uploadRequestRef.current = scope;
+    setUploading(true);
+    setError(null);
+    try {
+      await removeRequirementDocument(projectId, requirementDocId);
+      if (!isCurrentScope(scope)) return;
+      selectRequirementDocument(null);
+      setRequirementDocuments([]);
+      setReuseCandidate(null);
+      setShowReusePrompt(false);
+      onLog('已移除工作台需求');
     } catch (reason) {
       if (isCurrentScope(scope)) setError(getApiRequestErrorText(reason));
     } finally {
@@ -633,7 +592,7 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
       link.click();
       link.remove();
       window.URL.revokeObjectURL(url);
-      onLog(`已导出 Run #${activeRun.id} 的 Excel 测试用例`);
+      onLog(`已导出生成 Run #${activeRun.generation_number} 的 Excel 测试用例`);
     } catch (reason) {
       if (isCurrentScope(scope)) setError(getApiRequestErrorText(reason));
     } finally {
@@ -647,6 +606,7 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
     requirementDocuments,
     selectedWorkflow,
     requirementDocId,
+    sourceReadiness,
     caseBudget,
     loading,
     submitting,
@@ -658,8 +618,8 @@ export function useAgentWorkspace({ projectId, onLog }: Options) {
     showReusePrompt,
     error: error || Object.values(readErrors).filter(Boolean).join('；') || null,
     setCaseBudget,
-    refreshRequirementDocuments,
     uploadRequirement,
+    removeRequirement,
     runWorkflow,
     retryRun,
     reuseExistingGeneration,

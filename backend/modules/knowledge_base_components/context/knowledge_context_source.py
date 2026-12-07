@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from core.db.model_defs import KnowledgeDocument
 from modules.knowledge_base_components.context.context_ops import get_relevant_context_impl
+from modules.knowledge_base_components.repositories.knowledge_document_repository import MARKDOWN_DOC_TYPE
 from modules.knowledge_base_components.document.document_asset_service import (
     document_page_layout,
     document_page_text,
@@ -27,12 +29,16 @@ class KnowledgeBaseContextSourcePort(ContextSourcePort):
 
     source_kind = "project_knowledge"
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, retrieval_options: dict[str, Any] | None = None):
         self.db = db
+        self.retrieval_options = retrieval_options
 
     def retrieve(self, query: ContextQuery, *, budget: ContextBudget) -> list[ContextCandidate]:
         if query.project_id is None:
             return [self._unavailable(query, "project_scope_required")]
+        options = dict(self.retrieval_options or {})
+        if query.downstream_question:
+            options.update(upstream_change=query.upstream_change, downstream_question=query.downstream_question)
         try:
             payload = get_relevant_context_impl(
                 query.text,
@@ -41,6 +47,7 @@ class KnowledgeBaseContextSourcePort(ContextSourcePort):
                 db=self.db,
                 user_id=query.user_id,
                 debug=True,
+                retrieval_options=options,
             )
         except Exception as error:
             return [self._unavailable(query, "retrieval_error", error_type=type(error).__name__)]
@@ -85,7 +92,11 @@ class KnowledgeBaseContextSourcePort(ContextSourcePort):
             text = str(item.get("chunk_text") or "").strip()
             if not text:
                 continue
-            anchor = self._resolve_exact_anchor(document_id, text)
+            tabular_or_text = Path(document.filename or "").suffix.casefold() in {".csv", ".xlsx", ".xls", ".txt"}
+            if document.doc_type == MARKDOWN_DOC_TYPE or tabular_or_text:
+                anchor = self._text_anchor(document_id, document.content or "", text)
+            else:
+                anchor = self._resolve_exact_anchor(document_id, text)
             if anchor is None:
                 result.append(self._unavailable(
                     query,
@@ -95,11 +106,15 @@ class KnowledgeBaseContextSourcePort(ContextSourcePort):
                 ))
                 continue
             score = float(item.get("final_score") or item.get("score") or 0.0)
+            source_id = f"document:{document_id}:chunk:{item.get('chunk_id')}"
+            if item.get("compressed"):
+                span = anchor["source_span"]
+                source_id += f":{span['start']}-{span['end']}"
             result.append(
                 ContextCandidate(
                     source=ContextSourceRef(
                         source_kind=self.source_kind,
-                        source_id=f"document:{document_id}:chunk:{item.get('chunk_id')}",
+                        source_id=source_id,
                         scope="project",
                         scope_id=query.project_id,
                         revision=str(document.content_hash),
@@ -107,19 +122,32 @@ class KnowledgeBaseContextSourcePort(ContextSourcePort):
                         status="available",
                     ),
                     text=text,
-                    score=max(0.0, min(1.0, score)),
+                    # 排序已完成。回执与数据库归档使用相同的可重复序列化精度。
+                    score=round(max(0.0, min(1.0, score)), 6),
                     evidence={
                         "document_id": document_id,
                         "chunk_id": item.get("chunk_id"),
                         "filename": str(document.filename or item.get("filename") or ""),
                         "doc_type": str(document.doc_type or item.get("doc_type") or ""),
                         "retrieval_routes": list(item.get("recall_routes") or []),
+                        **{key: item[key] for key in ("base_score", "passage_support", "passage_hit_terms",
+                                                      "upstream_support", "upstream_hit_terms",
+                                                      "downstream_support", "downstream_hit_terms") if key in item},
                         "anchor_status": "exact",
                         "anchor": anchor,
                     },
                 )
             )
         return result or [self._unavailable(query, "no_usable_chunks")]
+
+    @staticmethod
+    def _text_anchor(document_id: int, body: str, chunk: str) -> dict[str, Any] | None:
+        start = body.find(chunk)
+        if start < 0 or body.find(chunk, start + 1) >= 0:
+            return None
+        end = start + len(chunk)
+        return {"document_id": document_id, "source_span": {"start": start, "end": end},
+                "line_from": body.count("\n", 0, start) + 1, "line_to": body.count("\n", 0, end) + 1}
 
     @staticmethod
     def _resolve_exact_anchor(document_id: int, chunk_text: str) -> dict[str, Any] | None:

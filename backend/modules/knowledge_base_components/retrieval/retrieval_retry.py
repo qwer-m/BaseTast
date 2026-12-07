@@ -249,7 +249,7 @@ def build_rerank_top(chunks: list[dict], limit: int) -> list[dict]:
     return result
 
 
-def build_final_chunk_debug(chunks: list[dict]) -> list[dict]:
+def build_final_chunk_debug(chunks: list[dict], *, full_text: bool = False) -> list[dict]:
     """构造最终返回片段调试结构。"""
     result: list[dict] = []
     for chunk in chunks:
@@ -262,7 +262,10 @@ def build_final_chunk_debug(chunks: list[dict]) -> list[dict]:
                 "chunk_source": chunk.get("chunk_source"),
                 "query_source": chunk.get("query_source"),
                 "score": float(chunk.get("score") or 0.0),
-                "base_score": float(chunk.get("base_score") or chunk.get("score") or 0.0),
+                "base_score": round(float(chunk.get("base_score", chunk.get("score") or 0.0)), 6),
+                **{key: chunk[key] for key in ("passage_support", "passage_hit_terms",
+                                               "upstream_support", "upstream_hit_terms",
+                                               "downstream_support", "downstream_hit_terms") if key in chunk},
                 "bonus_score": float(chunk.get("bonus_score") or 0.0),
                 "final_score": float(
                     chunk.get("final_score")
@@ -284,7 +287,8 @@ def build_final_chunk_debug(chunks: list[dict]) -> list[dict]:
                 "fusion_score": float(chunk.get("fusion_score") or chunk.get("final_score") or chunk.get("score") or 0.0),
                 "title_hit_terms": chunk.get("title_hit_terms") or [],
                 "content_hit_terms": chunk.get("content_hit_terms") or [],
-                "chunk_text": chunk_text[:1200],
+                "compressed": bool(chunk.get("compressed")),
+                "chunk_text": chunk_text if full_text else chunk_text[:1200],
             }
         )
     return result

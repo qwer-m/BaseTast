@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from core.db.model_defs import AgentRun
 from .contracts import AgentRunCreate
 from .dispatcher import start_agent_run_worker
+from .evaluation_gold import normalize_gold
 from .service import AgentPlatformService
 
 
@@ -25,6 +26,8 @@ def create_test_case_evaluation_run(
     reference_content: str,
     upload: dict[str, Any],
     baseline_groups: list[str] | None = None,
+    independent_gold: dict | None = None,
+    disable_result_cache: bool = False,
 ) -> AgentRun:
     """创建用例评测 Run，由 Agent 平台统一调度器异步执行。"""
 
@@ -35,7 +38,10 @@ def create_test_case_evaluation_run(
         "reference_content": reference_content,
         "baseline_groups": baseline_groups or [],
         "upload": upload,
+        "independent_gold": normalize_gold(independent_gold),
     }
+    if disable_result_cache:
+        input_payload["disable_result_cache"] = True
     service = AgentPlatformService(db, start_agent_run_worker)
     run, reason = service.create_run(
         request=AgentRunCreate(
@@ -48,5 +54,5 @@ def create_test_case_evaluation_run(
     if run is None:
         raise ValueError(f"无法创建用例评测 Run: {reason}")
     if reason == "already_active" and run.input_payload != input_payload:
-        raise EvaluationAlreadyRunningError(f"同一需求已有其他版本在评测（Run #{run.id}），请等待完成后再提交本版本")
+        raise EvaluationAlreadyRunningError("同一需求已有其他版本在评测，请等待完成后再提交本版本")
     return run

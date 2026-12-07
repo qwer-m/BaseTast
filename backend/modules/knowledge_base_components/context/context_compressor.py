@@ -93,15 +93,20 @@ def _compress_by_budget(
                 kept_by_original_priority += 1
             return True
 
-        if not selected and budget >= 128:
-            max_chars = int(budget * 1.6)
+        # 优先给高位证据留下可定位的原文片段，避免短小但无关的候选挤掉它。
+        remaining = budget - total_tokens
+        span = chunk.get("passage_span")
+        if remaining >= 128 and (span or not selected):
+            max_chars = int(remaining * 1.6)
+            start = max(0, min(int(span[0]) if span else 0, len(text) - max_chars))
+            excerpt = text[start:start + max_chars]
             clipped = dict(chunk)
-            clipped["chunk_text"] = text[:max_chars]
+            clipped["chunk_text"] = excerpt
             clipped["compressed"] = True
             clipped["kept_reason"] = f"{keep_reason}_clipped"
             selected.append(clipped)
             selected_keys.add(key)
-            total_tokens = _estimate_tokens(clipped["chunk_text"])
+            total_tokens += _estimate_tokens(excerpt)
             if keep_reason == "original_priority":
                 kept_by_original_priority += 1
             return True

@@ -115,8 +115,12 @@ def _run_retrieval_once(
     recall_callable = recall_fn or recall_chunks
     rerank_callable = rerank_fn or rerank_chunks
 
+    downstream_question = (retrieval_options or {}).get("downstream_question") or ""
+    dependency = {key: (retrieval_options or {})[key] for key in ("upstream_change", "downstream_question")
+                  if (retrieval_options or {}).get(key)}
+    focus = {"downstream_question": downstream_question} if downstream_question else {}
     recall_result = recall_callable(
-        question=question,
+        **focus,        question=question,
         project_id=project_id,
         top_k=tuning["recall_top_k"],
         rewrite_count=1 if tuning["enable_query_rewrite"] else 0,
@@ -135,6 +139,7 @@ def _run_retrieval_once(
 
     if tuning["enable_rerank"]:
         reranked_chunks = rerank_callable(
+            **dependency,
             chunks=rerank_candidates,
             question=question,
             top_k=tuning["rerank_top_n"],
@@ -176,7 +181,8 @@ def _run_retrieval_once(
     compressed = compress_context(
         chunks=diverse_candidates,
         max_tokens=max_tokens,
-        keep_original_top_n=2,
+        # 重排后的统一名次已比较各路证据，压缩时按该名次消费预算。
+        keep_original_top_n=0 if tuning["enable_rerank"] else 2,
     )
     selected_chunks = (compressed.get("selected_chunks") or [])[: max(1, int(limit))]
     context_text = _format_context_chunks(selected_chunks)

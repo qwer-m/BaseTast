@@ -60,14 +60,6 @@ body.ui-overhaul-v4 .evaluation-shell .evaluation-testcase-card .panel-card-prim
   margin-top: 8px;
 }
 
-body.ui-overhaul-v4 .knowledge-toolbar-card .panel-card-head {
-  margin-bottom: 8px;
-}
-
-body.ui-overhaul-v4 .knowledge-toolbar-card .input-group > .form-control {
-  min-height: 38px;
-}
-
 body.ui-overhaul-v4 .knowledge-content-area .doc-card .card-body {
   padding: 14px;
 }

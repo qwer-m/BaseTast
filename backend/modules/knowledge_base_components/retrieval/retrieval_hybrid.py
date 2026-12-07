@@ -1,14 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any
 
-from sqlalchemy.orm import Session
-
 from core.db.model_defs import KnowledgeDocument
-from modules.knowledge_base_components.repositories.knowledge_document_repository import (
-    KnowledgeDocumentRepository,
-)
+from modules.knowledge_base_components.query.query_rewriter import lexical_terms
 
 
 def _clamp01(value: float) -> float:
@@ -16,55 +13,9 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
 
 
-def extract_query_terms(query: str, limit: int = 12) -> list[str]:
-    """
-    提取 query 关键词。
-
-    说明：
-    - 中文取连续 2 字及以上，避免单字噪音；
-    - 英文/数字保留常见业务 token；
-    - 保序去重，便于前端展示命中解释。
-    """
-    raw_terms = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z][A-Za-z0-9_\-]{1,}|\d{2,}", query or "")
-    terms: list[str] = []
-    seen: set[str] = set()
-    for t in raw_terms:
-        # 中文注释：长中文串（例如“本库中都有哪些与机构相关的文档”）需要二次切词，
-        # 否则会变成一个大词，导致标题/正文命中率很差。
-        sub_terms: list[str]
-        if re.fullmatch(r"[\u4e00-\u9fff]{6,}", t):
-            pieces = re.split(
-                r"(?:有哪些|什么|如何|怎么|是否|以及|相关|本库|这个|那个|一个|一些|关于|对于|里面|中的|中的|都|与|和|及|或|的|了|在|中)",
-                t,
-            )
-            sub_terms = [p.strip() for p in pieces if len(p.strip()) >= 2]
-            if not sub_terms:
-                # 中文注释：兜底取 2~4 字 n-gram，避免无词可用。
-                sub_terms = [t[i : i + 3] for i in range(0, max(1, len(t) - 2))][:6]
-        else:
-            sub_terms = [t]
-
-        for sub in sub_terms:
-            key = sub.lower().strip()
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            terms.append(sub)
-            if len(terms) >= max(1, int(limit)):
-                break
-        if len(terms) >= max(1, int(limit)):
-            break
-    return terms
-
-
 def find_hit_terms(text: str, terms: list[str]) -> list[str]:
-    """找出 text 中实际命中的 query 词。"""
-    source = (text or "").lower()
-    hits: list[str] = []
-    for term in terms:
-        if term.lower() in source:
-            hits.append(term)
-    return hits
+    present = set(lexical_terms(text))
+    return [term for term in terms if term in present]
 
 
 def _split_passages(text: str, max_chars: int = 500) -> list[str]:
@@ -79,33 +30,31 @@ def _split_passages(text: str, max_chars: int = 500) -> list[str]:
     if not source:
         return []
 
-    units = re.split(r"(?:\r?\n)+|(?<=[。！？；;.!?])", source)
+    # 空行及知识库页标记是段界。保留段内原始换行，片段才能反查真实页码或行号。
+    paragraphs = re.split(r"(?:\r?\n){2,}|【第\s*\d+\s*页】", source)
     chunks: list[str] = []
     limit = max(120, int(max_chars))
-    for unit in units:
-        seg = unit.strip()
-        if not seg:
-            continue
-        if len(seg) <= limit:
-            chunks.append(seg)
-            continue
-        for i in range(0, len(seg), limit):
-            part = seg[i : i + limit].strip()
-            if part:
+    for paragraph in paragraphs:
+        start = 0
+        while start < len(paragraph):
+            end = min(start + limit, len(paragraph))
+            if end < len(paragraph):
+                breaks = list(re.finditer(r"[。！？；;.!?\n]", paragraph[start:end]))
+                if breaks:
+                    end = start + breaks[-1].end()
+            if part := paragraph[start:end].strip():
                 chunks.append(part)
+            start = end
     return chunks
 
 
 def build_keyword_candidates(
     *,
     query: str,
-    project_id: int,
-    db: Session | None,
-    doc_repository: KnowledgeDocumentRepository | None = None,
+    documents: list[KnowledgeDocument],
     query_source: str,
     top_docs: int = 8,
     per_doc_chunks: int = 2,
-    doc_types: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     从项目文档中构造关键词候选（补足纯向量召回盲区）。
@@ -114,21 +63,14 @@ def build_keyword_candidates(
     - 当 query 包含“销售/考勤/打卡”等业务词时，文件名命中可直接拉起候选；
     - 避免向量空间里“泛化文档”长期霸榜。
     """
-    active_repo = doc_repository or (KnowledgeDocumentRepository(db) if db is not None else None)
-    if active_repo is None:
-        return []
-
-    terms = extract_query_terms(query, limit=12)
+    terms = lexical_terms(query)
     if not terms:
         return []
 
-    sanitized_types = [str(item or "").strip().lower() for item in (doc_types or []) if str(item or "").strip()]
-    docs = active_repo.list_for_keyword_recall(project_id=project_id, doc_types=sanitized_types)
-
     scored_docs: list[tuple[float, KnowledgeDocument, list[str], list[str]]] = []
-    for doc in docs:
+    for doc in documents:
         title = str(doc.filename or "")
-        body_text = str(doc.summary or doc.content or "")
+        body_text = str(doc.content or doc.summary or "")
         if not body_text:
             continue
 
@@ -152,7 +94,7 @@ def build_keyword_candidates(
     per_doc = max(1, int(per_doc_chunks))
 
     for doc_score, doc, title_hits, content_hits in selected_docs:
-        text = str(doc.summary or doc.content or "")
+        text = str(doc.content or doc.summary or "")
         passages = _split_passages(text, max_chars=500)
         if not passages:
             continue
@@ -171,11 +113,11 @@ def build_keyword_candidates(
             passage_scored = [(0.05, lead, [])]
 
         passage_scored.sort(key=lambda x: x[0], reverse=True)
-        for idx, (p_score, passage, p_hits) in enumerate(passage_scored[:per_doc]):
+        for p_score, passage, p_hits in passage_scored[:per_doc]:
             candidates.append(
                 {
                     "chunk_text": passage,
-                    "chunk_id": f"kw:{doc.id}:{idx}",
+                    "chunk_id": f"kw:{doc.id}:{hashlib.sha256(passage.encode()).hexdigest()}",
                     "chunk_source": "raw",
                     "query_source": query_source,
                     "query": query,
@@ -194,9 +136,9 @@ def build_keyword_candidates(
                     "recall_routes": [f"{query_source}_keyword"],
                     "query_terms": terms,
                     "title_hit_terms": title_hits,
-                    "content_hit_terms": p_hits or content_hits,
+                    "content_hit_terms": p_hits,
                     "title_score": _clamp01(len(title_hits) / max(1, len(terms))),
-                    "keyword_score": _clamp01(max(p_score, len(content_hits) / max(1, len(terms)))),
+                    "keyword_score": _clamp01(p_score),
                     "doc_keyword_score": _clamp01(doc_score),
                 }
             )
@@ -220,7 +162,7 @@ def apply_hybrid_scores(
     - title_hit_terms / content_hit_terms
     """
     mode = str(retrieval_mode or "hybrid").lower()
-    terms = extract_query_terms(query, limit=12)
+    terms = lexical_terms(query)
 
     raw_weights = {
         "vector": max(0.0, float(vector_weight)),

@@ -62,13 +62,21 @@ def _build_storage_name(filename: str) -> str:
     return f"{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}_{uuid4().hex}{suffix}"
 
 
-async def save_upload_file_for_offline_parse(file: UploadFile) -> str:
-    """Persist upload first, then enqueue async parse."""
+async def save_upload_file_for_offline_parse(file: UploadFile) -> tuple[str, str]:
+    """保存待解析原件，同时计算原始文件的 SHA-256。"""
     OFFLINE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     stored_name = _build_storage_name(file.filename or "upload.bin")
     file_path = OFFLINE_UPLOAD_DIR / stored_name
-    file_path.write_bytes(await file.read())
-    return str(file_path)
+    digest = hashlib.sha256()
+    try:
+        with file_path.open("xb") as target:
+            while chunk := await file.read(1024 * 1024):
+                target.write(chunk)
+                digest.update(chunk)
+    except BaseException:
+        cleanup_offline_file(str(file_path))
+        raise
+    return str(file_path), digest.hexdigest()
 
 
 def cleanup_offline_file(file_path: str) -> None:
@@ -86,18 +94,20 @@ def create_pending_document_impl(
     doc_type: str,
     project_id: int,
     db: Session,
+    content_hash: str,
+    task_id: str,
     user_id: Optional[int] = None,
 ) -> KnowledgeDocument:
     """Create one pending document record before background parse."""
     repo = KnowledgeDocumentRepository(db)
-    min_order = repo.get_min_display_order(project_id=project_id)
+    min_order = repo.get_min_display_order(project_id=project_id, for_update=True)
     new_order = (min_order if min_order is not None else 0.0) - 1.0
 
     doc = KnowledgeDocument(
         filename=filename,
         content="",
         doc_type=doc_type,
-        content_hash=None,
+        content_hash=content_hash,
         project_id=project_id,
         project_specific_id=0,
         user_id=user_id,
@@ -105,7 +115,7 @@ def create_pending_document_impl(
         parse_status="pending",
         parse_error=None,
         parsed_at=None,
-        task_id=None,
+        task_id=task_id,
         retry_count=0,
     )
     repo.add(doc)
@@ -115,15 +125,14 @@ def create_pending_document_impl(
     return doc
 
 
-def bind_parse_task_impl(doc_id: int, task_id: str, db: Session) -> None:
-    """Bind task id onto document unless it already succeeded."""
-    repo = KnowledgeDocumentRepository(db)
-    doc = repo.get_by_id(doc_id)
-    if not doc or doc.parse_status == "success":
-        return
+def reserve_parse_retry_impl(doc: KnowledgeDocument, task_id: str, db: Session) -> None:
+    """原件相同但解析失败或资产缺失时，原记录登记新的解析任务。"""
     doc.task_id = task_id
     doc.parse_status = "pending"
-    repo.commit()
+    doc.parse_error = None
+    doc.parsed_at = None
+    doc.retry_count = 0
+    db.commit()
 
 
 def mark_parse_retry_impl(
@@ -136,7 +145,7 @@ def mark_parse_retry_impl(
     """Mark transient failure before retry, unless already successful."""
     repo = KnowledgeDocumentRepository(db)
     doc = repo.get_by_id(doc_id)
-    if not doc or doc.parse_status == "success":
+    if not doc or doc.parse_status == "success" or (task_id and doc.task_id and doc.task_id != task_id):
         return
     doc.parse_status = "pending"
     doc.retry_count = retry_count
@@ -156,7 +165,7 @@ def mark_parse_failed_impl(
     """Mark final parse failure unless already successful."""
     repo = KnowledgeDocumentRepository(db)
     doc = repo.get_by_id(doc_id)
-    if not doc or doc.parse_status == "success":
+    if not doc or doc.parse_status == "success" or (task_id and doc.task_id and doc.task_id != task_id):
         return
     doc.parse_status = "failed"
     doc.parse_error = safe_error_message(error)
@@ -209,7 +218,8 @@ def parse_document_offline_impl(
 
     source_bytes = Path(file_path).read_bytes()
     content_hash = hashlib.sha256(source_bytes).hexdigest()
-    # 每次上传都是独立文档输入；内容指纹仅用于资产一致性校验，不用于复用或拦截。
+    if doc.content_hash and doc.content_hash != content_hash:
+        raise ValueError("待解析原件与上传时的文件指纹不一致")
 
     asset_result = prepare_document_assets(
         document_id=int(doc.id),
@@ -268,6 +278,7 @@ def queue_document_parse_impl(
     file_path: str,
     force: bool = False,
     user_id: Optional[int] = None,
+    task_id: Optional[str] = None,
 ):
     """Queue offline parse through task dispatcher adapter."""
     return enqueue_parse_document_task(
@@ -275,4 +286,5 @@ def queue_document_parse_impl(
         file_path=file_path,
         force=force,
         user_id=user_id,
+        task_id=task_id,
     )

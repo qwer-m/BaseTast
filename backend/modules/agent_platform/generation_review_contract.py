@@ -71,6 +71,75 @@ def required_case_scope_ids(state):
     ))) for identity, record in state["cases"]["items"].items()}
 
 
+def affected_review_input(payload, previous, references):
+    """同一验收范围内，以已验证回执和当前用例版本确定重审范围。"""
+    if not references or previous["result"]["verdict"] != "changes_requested":
+        return None
+    versions = previous["snapshot"]["case_versions"]
+    cases = payload["cases"]
+    if {case["case_id"] for case in cases} != set(versions):
+        return None
+    changed = {case["case_id"] for case in cases if case["version"] != versions[case["case_id"]]}
+    if not changed:
+        return None
+
+    prior_checks = previous["result"]["case_checks"]
+    rechecked_cases = changed | {row["case_id"] for row in prior_checks if not row["valid"]}
+    requirements = payload["review_requirements"]
+    case_scopes = requirements["case_scope_evidence_ids"]
+    sources = {identity for key in rechecked_cases for identity in case_scopes[key]}
+    visible = set(rechecked_cases)
+    for issue in payload["open_issues"]:
+        sources.update(issue["source_refs"])
+        visible.update(issue["target_case_ids"])
+    for row in prior_checks:
+        if row["case_id"] in rechecked_cases:
+            sources.update(row["scope_evidence_ids"])
+
+    pending_branches = {}
+    for row in previous["raw_result"]["source_checks"]:
+        evidence_id = row["evidence_id"]
+        for index, branch in enumerate(row["branches"], 1):
+            key = f"{evidence_id}/{index}"
+            if key in references:
+                continue
+            if branch["disposition"] in {"reference", "superseded"} and not rechecked_cases.intersection(branch["case_ids"]):
+                continue
+            sources.add(evidence_id)
+            visible.update(branch["case_ids"])
+            pending_branches[key] = {"evidence_id": evidence_id, "branch": branch}
+
+    if sources == set(requirements["source_evidence_ids"]) and visible == set(versions):
+        return None
+    source_ids = [key for key in requirements["source_evidence_ids"] if key in sources]
+    return {**payload, "review_mode": "recheck_affected",
+            "cases": [case for case in cases if case["case_id"] in visible],
+            "case_index": [{key: case[key] for key in ("case_id", "title", "module")}
+                           for case in cases if case["case_id"] not in visible],
+            "previous_unverified_branches": pending_branches,
+            "review_requirements": {**requirements, "source_evidence_ids": source_ids,
+                "case_count": len(rechecked_cases),
+                "case_scope_evidence_ids": {key: case_scopes[key] for key in sorted(rechecked_cases)}}}
+
+
+def merge_affected_review(output, model_input, previous):
+    """仅替换已请求的回执，合并结果继续通过完整范围、问题和见证校验。"""
+    _fields(output, {"source_checks", "case_checks", "business_questions", "issue_resolutions"}, "局部复审")
+    requirements = model_input["review_requirements"]
+    merged = dict(output)
+    for field, name, expected in (
+            ("source_checks", "evidence_id", set(requirements["source_evidence_ids"])),
+            ("case_checks", "case_id", set(requirements["case_scope_evidence_ids"]))):
+        rows = output[field]
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get(name), str) for row in rows):
+            _error("局部复审回执缺少有效编号", field=field, expected_ids=sorted(expected))
+        by_id = {row[name]: row for row in rows}
+        if len(by_id) != len(rows) or by_id.keys() != expected:
+            _error("局部复审必须提交各要求编号一次", field=field, expected_ids=sorted(expected), actual_ids=sorted(by_id))
+        merged[field] = [by_id.get(row[name], row) for row in previous["raw_result"][field]]
+    return merged
+
+
 def _check_receipts(state, payload, output, *, wire):
     """同一套校验处理模型语义和内部回执；wire 不接受平台计算的范围字段。"""
     case_records = state["cases"]["items"]

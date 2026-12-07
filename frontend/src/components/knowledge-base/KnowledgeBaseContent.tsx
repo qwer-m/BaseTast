@@ -1,6 +1,6 @@
 ﻿import { Badge, Button, Card, OverlayTrigger, Placeholder, Popover } from 'react-bootstrap';
 import { FaCalendarAlt, FaEye, FaFileAlt, FaLink, FaTimes, FaTrash } from 'react-icons/fa';
-import { docTypeColor, docTypeMap } from './types';
+import { docTypeColor, docTypeMap, isRequirementDocType, MARKDOWN_DOC_TYPE } from './types';
 import type { Doc, DragTarget, LinkedDoc } from './types';
 
 type KnowledgeBaseContentProps = {
@@ -103,12 +103,12 @@ export function KnowledgeBaseContent({
                       {doc.filename}
                     </Card.Title>
 
-                    <div className="knowledge-link-block knowledge-link-scroll bg-white bg-opacity-50 rounded p-2 mb-3 border border-light">
+                    <div hidden={doc.doc_type === MARKDOWN_DOC_TYPE} className="knowledge-link-block knowledge-link-scroll bg-white bg-opacity-50 rounded p-2 mb-3 border border-light">
                       <div className="d-flex justify-content-between align-items-center mb-2">
                         <small className="text-muted fw-bold knowledge-link-caption">
-                          {['requirement', 'product_requirement', 'incomplete'].includes(doc.doc_type) ? '关联用例' : '关联需求'}
+                          {isRequirementDocType(doc.doc_type) ? '关联用例' : '关联需求'}
                         </small>
-                        {['requirement', 'product_requirement', 'incomplete'].includes(doc.doc_type) ? (
+                        {isRequirementDocType(doc.doc_type) ? (
                           <Button
                             variant="link"
                             className="p-0 text-primary small knowledge-link-manage-btn"

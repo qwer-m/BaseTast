@@ -105,6 +105,8 @@ def build_parse_status_response(
 def build_upload_knowledge_response(doc: KnowledgeDocument, enqueue_result: dict) -> dict:
     response = {
         "success": True,
+        "duplicate": bool(enqueue_result.get("duplicate")),
+        "requeued": bool(enqueue_result.get("requeued")),
         "id": doc.id,
         "display_id": doc.project_specific_id,
         "filename": doc.filename,
@@ -113,7 +115,7 @@ def build_upload_knowledge_response(doc: KnowledgeDocument, enqueue_result: dict
         "parse_status": doc.parse_status,
         "parse_error": doc.parse_error,
         "parsed_at": _to_iso(doc.parsed_at),
-        "task_id": enqueue_result.get("task_id"),
+        "task_id": enqueue_result.get("task_id", doc.task_id),
         "retry_count": doc.retry_count,
     }
     if enqueue_result.get("queue_result") is not None:
