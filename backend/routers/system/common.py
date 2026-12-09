@@ -119,13 +119,17 @@ async def upload_knowledge(
     if doc_type == MARKDOWN_DOC_TYPE and Path(file.filename or "").suffix.lower() != ".md":
         raise HTTPException(status_code=400, detail="请选择 .md 文件上传。")
 
+    # 结束鉴权只读事务。上传按项目加锁，READ COMMITTED 让查重只锁命中行，避免不同项目争用同一哈希间隙。
+    user_id = current_user.id
+    db.rollback()
+    db.connection(execution_options={"isolation_level": "READ COMMITTED"})
     enqueue_result = await knowledge_base.enqueue_document_for_offline_parse(
         file=file,
         project_id=project_id,
         doc_type=doc_type,
         db=db,
         force=force,
-        user_id=current_user.id,
+        user_id=user_id,
     )
     doc = enqueue_result["document"]
 

@@ -83,7 +83,7 @@ export function KnowledgeBaseContent({
                   onMouseEnter={() => onMouseEnter(doc)}
                   tabIndex={0}
                   role="article"
-                  aria-label={`${doc.filename}, 类型: ${docTypeMap[doc.doc_type]}`}
+                  aria-label={`文档 #${doc.display_id}，${doc.filename}，${docTypeMap[doc.doc_type] || doc.doc_type}`}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') onPreview(doc);
                     if (e.key === 'Delete') onDelete(doc);
@@ -92,7 +92,7 @@ export function KnowledgeBaseContent({
                   <Card.Body className="d-flex flex-column">
                     <div className="d-flex justify-content-between align-items-start mb-2">
                       <Badge bg={docTypeColor[doc.doc_type] || 'secondary'} className="mb-2">
-                        {docTypeMap[doc.doc_type] || doc.doc_type}
+                        #{doc.display_id} · {docTypeMap[doc.doc_type] || doc.doc_type}
                       </Badge>
                       <small className="text-muted d-flex align-items-center gap-1 knowledge-meta-date">
                         <FaCalendarAlt /> {new Date(doc.created_at).toLocaleDateString()}
@@ -136,7 +136,7 @@ export function KnowledgeBaseContent({
                               overlay={
                                 <Popover id={`popover-${ld.id}`}>
                                   <Popover.Header as="h3" className="fs-6">
-                                    {ld.filename}
+                                    #{ld.display_id} {ld.filename}
                                   </Popover.Header>
                                   <Popover.Body className="small text-secondary py-2">
                                     {ld.content_preview ? <div className="knowledge-popover-preview">{ld.content_preview}</div> : '暂无预览'}
@@ -145,7 +145,7 @@ export function KnowledgeBaseContent({
                               }
                             >
                               <Badge bg="secondary" text="light" className="border fw-normal text-truncate position-relative pe-3 knowledge-linked-badge">
-                                {ld.filename}
+                                #{ld.display_id} {ld.filename}
                                 <span
                                   className="position-absolute top-50 end-0 translate-middle-y me-1 text-danger p-0 d-flex align-items-center justify-content-center knowledge-unlink-dot"
                                   onClick={(e) => {

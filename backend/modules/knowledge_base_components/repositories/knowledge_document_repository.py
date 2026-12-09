@@ -49,24 +49,9 @@ class KnowledgeDocumentRepository:
         query = self.db.query(KnowledgeDocument).filter(KnowledgeDocument.id == doc_id)
         return (query.populate_existing().with_for_update() if for_update else query).first()
 
-    def find_duplicate_by_hash(
-        self,
-        *,
-        project_id: int,
-        content_hash: str,
-        exclude_doc_id: int | None = None,
-    ) -> Optional[KnowledgeDocument]:
-        query = self.db.query(KnowledgeDocument).filter(
-            KnowledgeDocument.content_hash == content_hash,
-            KnowledgeDocument.project_id == project_id,
-        )
-        if exclude_doc_id is not None:
-            query = query.filter(KnowledgeDocument.id != exclude_doc_id)
-        return query.first()
-
-    def lock_project_upload(self, *, project_id: int) -> None:
+    def lock_project_upload(self, *, project_id: int) -> Project:
         """同项目的上传串行登记，避免并发请求都认为文件还不存在。"""
-        self.db.query(Project.id).filter(Project.id == project_id).with_for_update().one()
+        return self.db.query(Project).filter(Project.id == project_id).populate_existing().with_for_update().one()
 
     def list_uploads_by_hash(self, *, project_id: int, doc_type: str, content_hash: str) -> list[KnowledgeDocument]:
         """在上传登记事务内查询原文件相同的同类文档。"""
@@ -83,49 +68,8 @@ class KnowledgeDocumentRepository:
             .all()
         )
 
-    def find_latest_by_identity(
-        self,
-        *,
-        project_id: int,
-        user_id: int | None,
-        doc_type: str | None,
-        filename: str,
-        exclude_doc_id: int | None = None,
-    ) -> Optional[KnowledgeDocument]:
-        query = self.db.query(KnowledgeDocument).filter(
-            KnowledgeDocument.project_id == project_id,
-            KnowledgeDocument.filename == filename,
-        )
-        if user_id is None:
-            query = query.filter(KnowledgeDocument.user_id.is_(None))
-        else:
-            query = query.filter(KnowledgeDocument.user_id == user_id)
-        if doc_type is None:
-            query = query.filter(KnowledgeDocument.doc_type.is_(None))
-        else:
-            query = query.filter(KnowledgeDocument.doc_type == doc_type)
-        if exclude_doc_id is not None:
-            query = query.filter(KnowledgeDocument.id != exclude_doc_id)
-        return query.order_by(KnowledgeDocument.created_at.desc(), KnowledgeDocument.id.desc()).first()
-
-    def find_by_hash(self, *, content_hash: str) -> Optional[KnowledgeDocument]:
-        return (
-            self.db.query(KnowledgeDocument)
-            .filter(KnowledgeDocument.content_hash == content_hash)
-            .first()
-        )
-
-    def get_min_display_order(self, *, project_id: int, for_update: bool = False) -> float | None:
-        if for_update:
-            row = (self.db.query(KnowledgeDocument.display_order)
-                   .filter(KnowledgeDocument.project_id == project_id, KnowledgeDocument.display_order.isnot(None))
-                   .order_by(KnowledgeDocument.display_order.asc()).with_for_update().first())
-            return row[0] if row is not None else None
-        return (
-            self.db.query(func.min(KnowledgeDocument.display_order))
-            .filter(KnowledgeDocument.project_id == project_id)
-            .scalar()
-        )
+    def get_min_display_order(self, *, project_id: int) -> float | None:
+        return self.db.query(func.min(KnowledgeDocument.display_order)).filter_by(project_id=project_id).scalar()
 
     def list_linked_by_source(self, source_doc_id: int) -> list[KnowledgeDocument]:
         return (
@@ -209,18 +153,6 @@ class KnowledgeDocumentRepository:
         if cleaned_types:
             query = query.filter(KnowledgeDocument.doc_type.in_(cleaned_types))
         return query.order_by(KnowledgeDocument.created_at.desc()).all()
-
-    def list_for_reindex(self, *, project_id: int, doc_type: str) -> list[KnowledgeDocument]:
-        return (
-            self.db.query(KnowledgeDocument)
-            .filter(
-                KnowledgeDocument.doc_type == doc_type,
-                KnowledgeDocument.project_id == project_id,
-            )
-            .order_by(KnowledgeDocument.created_at.asc(), KnowledgeDocument.id.asc())
-            .with_for_update()
-            .all()
-        )
 
     def get_project_doc(self, *, project_id: int, doc_id: int) -> Optional[KnowledgeDocument]:
         return (

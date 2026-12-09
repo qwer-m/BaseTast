@@ -5,11 +5,16 @@ from datetime import datetime
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
 
 from core.db.database import SessionLocal
-from core.db.model_defs import KnowledgeDocument, Project, User
-from modules.knowledge_base_components.repositories.knowledge_document_repository import USER_MANAGED_DOC_TYPES
+from core.db.model_defs import Base, KnowledgeDocument, Project, User
+from modules.knowledge_base_components.document.document_ops import move_document_impl
+from modules.knowledge_base_components.document.offline_parse import create_pending_document_impl
+from modules.knowledge_base_components.repositories.knowledge_document_repository import (
+    KnowledgeDocumentRepository, USER_MANAGED_DOC_TYPES,
+)
 from routers.orchestration.evaluation_history_routes import get_evaluation_history
 from routers.orchestration.evaluation_shared import get_owned_project
 from routers.system import common
@@ -97,6 +102,51 @@ def test_list_knowledge_clamps_out_of_range_page(real_db, document_groups):
         "page": total_pages, "page_size": page_size, "total": len(visible), "total_pages": total_pages,
     }
     assert [item["id"] for item in result["documents"]] == [row.id for row in expected]
+
+
+def test_project_document_numbers_survive_reorder_delete_and_rollback(real_db):
+    """在独立库用真实上传记录验证项目编号，避免消耗业务库的编号。"""
+    uploads = real_db.query(
+        KnowledgeDocument.filename, KnowledgeDocument.content_hash, KnowledgeDocument.doc_type,
+        KnowledgeDocument.task_id,
+    ).filter(KnowledgeDocument.content_hash.isnot(None)).order_by(KnowledgeDocument.id)
+    samples = {}
+    for row in uploads:
+        samples.setdefault(row.doc_type, row)
+        if len(samples) == 2:
+            break
+    names = real_db.query(Project.name).order_by(Project.id).limit(2).all()
+    if len(samples) < 2 or len(names) < 2:
+        pytest.skip("缺少验证跨项目和跨类型编号的真实记录")
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    engine.dialect.type_compiler_instance.visit_LONGTEXT = lambda _value, **_kwargs: "TEXT"
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        project, other = (Project(name=name) for name, in names)
+        db.add_all([project, other])
+        db.commit()
+        repo = KnowledgeDocumentRepository(db)
+
+        def register(project_id, upload):
+            locked = repo.lock_project_upload(project_id=project_id)
+            return create_pending_document_impl(project=locked, db=db, **upload._mapping)
+
+        first, second = samples.values()
+        one = register(project.id, first)
+        two = register(project.id, second)
+        independent = register(other.id, second)
+        db.commit()
+        assert (one.project_specific_id, two.project_specific_id, independent.project_specific_id) == (1, 2, 1)
+        assert move_document_impl(project.id, two.id, one.id, "before", db)
+        assert two.display_order > one.display_order
+        assert (one.project_specific_id, two.project_specific_id) == (1, 2)
+        db.delete(two)
+        db.commit()
+        assert register(project.id, second).project_specific_id == 3
+        db.rollback()
+        assert register(project.id, second).project_specific_id == 3
+        db.commit()
+    engine.dispose()
 
 
 def test_knowledge_list_hides_real_internal_artifacts(real_db, document_groups):

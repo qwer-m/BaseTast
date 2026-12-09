@@ -1,4 +1,4 @@
-from ._shared import Base, Column, Integer, String, Boolean, JSON, DateTime, ForeignKey, Float, Text, func, relationship, backref, LONGTEXT
+from ._shared import Base, Column, Integer, String, Boolean, JSON, DateTime, ForeignKey, Float, Text, func, relationship, backref, LONGTEXT, UniqueConstraint
 
 class KnowledgeDocument(Base):
     """
@@ -9,6 +9,7 @@ class KnowledgeDocument(Base):
     支持文档间的关联 (如测试用例 -> 需求)。
     """
     __tablename__ = "knowledge_documents"
+    __table_args__ = (UniqueConstraint("project_id", "project_specific_id", name="uq_knowledge_project_number"),)
 
     # 主键ID
     id = Column(Integer, primary_key=True, index=True)
@@ -19,7 +20,7 @@ class KnowledgeDocument(Base):
     # 关联的项目ID
     project_id = Column(Integer, ForeignKey('projects.id'), nullable=True)
     
-    # 项目内的序号（仅需求文档使用）
+    # 项目内所有文档类型共用的知识库编号
     project_specific_id = Column(Integer, nullable=False, comment="项目内自增ID (用于展示)")
     
     # 文件名

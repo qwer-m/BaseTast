@@ -14,7 +14,7 @@ from fastapi import UploadFile
 from sqlalchemy.orm import Session
 
 from core.db import db_utc_now
-from core.db.model_defs import KnowledgeDocument
+from core.db.model_defs import KnowledgeDocument, Project
 from core.processing.file_processing import parse_file_path
 from modules.knowledge_base_components.document.document_index_service import (
     delete_document_indexes,
@@ -89,18 +89,19 @@ def cleanup_offline_file(file_path: str) -> None:
 
 
 def create_pending_document_impl(
-    module,
+    *,
+    project: Project,
     filename: str,
     doc_type: str,
-    project_id: int,
     db: Session,
     content_hash: str,
     task_id: str,
     user_id: Optional[int] = None,
 ) -> KnowledgeDocument:
-    """Create one pending document record before background parse."""
+    """在已锁定的项目内登记新原件，编号与文档随上传事务一起提交。"""
     repo = KnowledgeDocumentRepository(db)
-    min_order = repo.get_min_display_order(project_id=project_id, for_update=True)
+    project.last_knowledge_document_number += 1
+    min_order = repo.get_min_display_order(project_id=project.id)
     new_order = (min_order if min_order is not None else 0.0) - 1.0
 
     doc = KnowledgeDocument(
@@ -108,8 +109,8 @@ def create_pending_document_impl(
         content="",
         doc_type=doc_type,
         content_hash=content_hash,
-        project_id=project_id,
-        project_specific_id=0,
+        project_id=project.id,
+        project_specific_id=project.last_knowledge_document_number,
         user_id=user_id,
         display_order=new_order,
         parse_status="pending",
@@ -120,8 +121,6 @@ def create_pending_document_impl(
     )
     repo.add(doc)
     db.flush()
-    module.reindex_project_specific_ids(doc_type, project_id, db)
-    repo.refresh(doc)
     return doc
 
 
@@ -132,7 +131,7 @@ def reserve_parse_retry_impl(doc: KnowledgeDocument, task_id: str, db: Session) 
     doc.parse_error = None
     doc.parsed_at = None
     doc.retry_count = 0
-    db.commit()
+    db.flush()
 
 
 def mark_parse_retry_impl(
@@ -178,7 +177,6 @@ def mark_parse_failed_impl(
 
 
 def parse_document_offline_impl(
-    module,
     doc_id: int,
     file_path: str,
     db: Session,
@@ -189,7 +187,7 @@ def parse_document_offline_impl(
 ) -> dict:
     """离线资产准备流程：解析真实资产、建立可重建索引并完成状态切换。"""
     repo = KnowledgeDocumentRepository(db)
-    doc = repo.get_by_id(doc_id)
+    doc = repo.get_by_id(doc_id, for_update=True)
     if not doc:
         raise ValueError(f"knowledge document not found: {doc_id}")
 
