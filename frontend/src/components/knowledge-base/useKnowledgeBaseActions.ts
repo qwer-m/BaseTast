@@ -165,11 +165,12 @@ export function useKnowledgeBaseActions({
     try {
       const response = await uploadKnowledgeDocument(uploadData);
       if (!response.success) throw new Error("上传请求未成功入队");
+      const documentLabel = `#${response.display_id} ${response.filename}`;
       setToastMsg({
         type: "success",
-        msg: response.requeued ? `已找到相同文件，正在重新解析：${response.filename}`
-          : response.duplicate ? `已存在相同文件，已复用：${response.filename}`
-          : `上传成功：${response.filename}`,
+        msg: response.requeued ? `正在重新解析 ${documentLabel}`
+          : response.duplicate ? `已复用 ${documentLabel}`
+          : `已上传 ${documentLabel}`,
       });
       setFile(null);
       previewCache.current.clear();
@@ -216,23 +217,24 @@ export function useKnowledgeBaseActions({
   };
 
   const handlePreview = async (document: Doc) => {
+    const title = `#${document.display_id} ${document.filename}`;
     setPreviewLoading(true);
     setShowPreview(true);
 
     const cachedDetail = previewCache.current.get(document.id);
     if (cachedDetail) {
-      setPreviewDoc({ title: cachedDetail.filename, content: cachedDetail.content });
+      setPreviewDoc({ title, content: cachedDetail.content });
       setPreviewLoading(false);
       return;
     }
 
-    setPreviewDoc({ title: document.filename, content: "正在加载..." });
+    setPreviewDoc({ title, content: "正在加载..." });
     try {
       const detail = await fetchKnowledgeDoc(document.id);
       previewCache.current.set(document.id, detail);
-      setPreviewDoc({ title: detail.filename, content: detail.content });
+      setPreviewDoc({ title, content: detail.content });
     } catch (error) {
-      setPreviewDoc({ title: document.filename, content: `加载失败：${formatError(error)}` });
+      setPreviewDoc({ title, content: `加载失败：${formatError(error)}` });
     } finally {
       setPreviewLoading(false);
     }

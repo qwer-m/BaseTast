@@ -32,6 +32,7 @@ export type UploadKnowledgeDocumentResponse = {
   duplicate: boolean;
   requeued: boolean;
   id: number;
+  display_id: number;
   filename: string;
 };
 

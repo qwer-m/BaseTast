@@ -9,24 +9,20 @@
 
 from __future__ import annotations
 
-import hashlib
 from typing import Optional
 from uuid import uuid4
 
 from fastapi import UploadFile
 from sqlalchemy.orm import Session
 
-from core.db.model_defs import KnowledgeDocument
 from modules.knowledge_base_components.context.context_ops import (
     get_all_context_impl,
     get_relevant_context_impl,
 )
 from modules.knowledge_base_components.document.document_ops import (
-    add_document_impl,
     delete_document_impl,
     move_document_impl,
     reorder_documents_impl,
-    update_document_impl,
 )
 from modules.knowledge_base_components.document.offline_parse import (
     cleanup_offline_file,
@@ -46,45 +42,6 @@ from modules.knowledge_base_components.repositories.knowledge_document_repositor
 class KnowledgeBaseModule:
     """知识库统一门面。"""
 
-    def calculate_hash(self, content: str) -> str:
-        """计算内容哈希，用于去重判定。"""
-        return hashlib.sha256(content.encode("utf-8")).hexdigest()
-
-    def reindex_project_specific_ids(self, doc_type: str, project_id: int, db: Session):
-        """
-        维护项目内同类型文档的连续编号。
-
-        该编号用于业务展示，不替代全局主键。
-        """
-        repo = KnowledgeDocumentRepository(db)
-        remaining_docs = repo.list_for_reindex(project_id=project_id, doc_type=doc_type)
-
-        for idx, remaining_doc in enumerate(remaining_docs, 1):
-            remaining_doc.project_specific_id = idx
-
-        repo.commit()
-        return len(remaining_docs)
-
-    def check_duplicate(self, content: str, db: Session) -> bool:
-        """按内容哈希检查是否存在重复文档。"""
-        content_hash = self.calculate_hash(content)
-        repo = KnowledgeDocumentRepository(db)
-        exists = repo.find_by_hash(content_hash=content_hash)
-        return exists is not None
-
-    def add_document(
-        self,
-        filename: str,
-        content: str,
-        doc_type: str,
-        project_id: int,
-        db: Session,
-        force: bool = False,
-        user_id: int = None,
-    ):
-        """同步新增已解析文档。"""
-        return add_document_impl(self, filename, content, doc_type, project_id, db, force, user_id)
-
     async def enqueue_document_for_offline_parse(
         self,
         file: UploadFile,
@@ -97,19 +54,19 @@ class KnowledgeBaseModule:
         """
         上传入队门面。
 
-        原始文件按项目和类型查重，只有新文件需要登记并提交解析任务。
+        同一项目和类型下只为新文件分配编号，强制重解析复用已有记录。
         """
         file_path, content_hash = await save_upload_file_for_offline_parse(file)
         repo = KnowledgeDocumentRepository(db)
         task_id = str(uuid4())
         try:
-            repo.lock_project_upload(project_id=project_id)
-            matches = [] if force else repo.list_uploads_by_hash(
+            project = repo.lock_project_upload(project_id=project_id)
+            matches = repo.list_uploads_by_hash(
                 project_id=project_id, doc_type=doc_type, content_hash=content_hash,
             )
             for existing in matches:
                 if existing.parse_status in ("pending", "parsing") or (
-                    existing.parse_status == "success" and has_reusable_document_assets(existing.id, content_hash)
+                    not force and existing.parse_status == "success" and has_reusable_document_assets(existing.id, content_hash)
                 ):
                     cleanup_offline_file(file_path)
                     repo.commit()
@@ -119,45 +76,32 @@ class KnowledgeBaseModule:
                 reserve_parse_retry_impl(doc, task_id, db)
             else:
                 doc = create_pending_document_impl(
-                    self,
+                    project=project,
                     filename=file.filename or "untitled",
                     doc_type=doc_type,
-                    project_id=project_id,
                     db=db,
                     content_hash=content_hash,
                     task_id=task_id,
                     user_id=user_id,
                 )
+            # 文档行已 flush 且被当前事务锁定，Worker 必须在认领时等到提交。
+            task = queue_document_parse_impl(
+                doc_id=doc.id, file_path=file_path, force=force, user_id=user_id, task_id=task_id,
+            )
         except Exception:
             repo.rollback()
             cleanup_offline_file(file_path)
             raise
-        try:
-            task = queue_document_parse_impl(
-                doc_id=doc.id,
-                file_path=file_path,
-                force=force,
-                user_id=user_id,
-                task_id=task_id,
-            )
-            db.refresh(doc)
-            return {
-                "document": doc,
-                "duplicate": bool(matches),
-                "requeued": bool(matches),
-                "task_id": task.task_id,
-                "queue_result": task.to_dict(),
-            }
-        except Exception as e:
-            cleanup_offline_file(file_path)
-            self.mark_document_parse_failed(
-                doc_id=doc.id,
-                error=e,
-                db=db,
-                task_id=task_id,
-                retry_count=doc.retry_count,
-            )
-            raise
+
+        # 发布已成功，原件归 Worker。即使提交回执或 HTTP 响应丢失也不能删除它。
+        repo.commit()
+        return {
+            "document": doc,
+            "duplicate": bool(matches),
+            "requeued": bool(matches),
+            "task_id": task.task_id,
+            "queue_result": task.to_dict(),
+        }
 
     def parse_document_offline(
         self,
@@ -171,7 +115,6 @@ class KnowledgeBaseModule:
     ) -> dict:
         """离线解析门面，供 Celery 任务执行实际解析与索引。"""
         return parse_document_offline_impl(
-            self,
             doc_id=doc_id,
             file_path=file_path,
             db=db,
@@ -319,15 +262,9 @@ class KnowledgeBaseModule:
         """全量上下文门面。"""
         return get_all_context_impl(db, project_id, user_id, max_docs)
 
-    def update_document(
-        self, doc_id: int, filename: str, content: str, doc_type: str, db: Session
-    ):
-        """更新文档门面。"""
-        return update_document_impl(self, doc_id, filename, content, doc_type, db)
-
     def delete_document(self, doc_id: int, db: Session, *, project_id: int, user_id: int) -> list[int] | None:
         """删除文档门面。"""
-        return delete_document_impl(self, doc_id, db, project_id=project_id, user_id=user_id)
+        return delete_document_impl(doc_id, db, project_id=project_id, user_id=user_id)
 
     def move_document(
         self, project_id: int, doc_id: int, anchor_doc_id: int, position: str, db: Session

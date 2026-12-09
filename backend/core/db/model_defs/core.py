@@ -79,6 +79,9 @@ class Project(Base):
     # 关联用户ID (项目所有者)
     user_id = Column(Integer, ForeignKey('users.id'), nullable=True)
 
+    # 历史发出的最大知识库编号，删除文档时保留。
+    last_knowledge_document_number = Column(Integer, nullable=False, server_default="0")
+
     # 项目名称
     name = Column(String(100), nullable=False, comment="项目名称")
     

@@ -64,7 +64,7 @@ export function ManageRelationModal({
       </Modal.Header>
       <Modal.Body className="p-0">
         <div className="p-3 bg-light border-bottom">
-          <h6 className="mb-1 text-primary">{manageTarget?.filename}</h6>
+          <h6 className="mb-1 text-primary">{manageTarget && `#${manageTarget.display_id} ${manageTarget.filename}`}</h6>
           <p className="small text-secondary mb-0">点击下列候选项以添加或移除关联测试用例。</p>
         </div>
         <div className="overflow-auto knowledge-manage-list">
@@ -96,7 +96,7 @@ export function ManageRelationModal({
                       {c._isLinked ? <FaTimes size={10} /> : <FaPlus size={10} />}
                     </Button>
                     <div>
-                      <div className="fw-medium">{c.filename}</div>
+                      <div className="fw-medium">#{c.display_id} {c.filename}</div>
                       <div className="small text-muted">
                         {new Date(c.created_at).toLocaleDateString()} · {(c.file_size || 0) / 1024 < 1 ? '<1KB' : `${((c.file_size || 0) / 1024).toFixed(1)}KB`}
                       </div>

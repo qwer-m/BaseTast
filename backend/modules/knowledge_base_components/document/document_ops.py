@@ -1,24 +1,12 @@
 """Knowledge base document operations."""
 
-# Keep facade logic split out of knowledge_base.py.
-
-
-from typing import Optional
-
 from sqlalchemy.orm import Session
 
 from core.cache_layer.chroma_client import chroma_client
-from core.db.model_defs import KnowledgeDocument
 from modules.agent_platform.run_deletion import delete_knowledge_document_runs
 from modules.agent_platform.sources import SourceSnapshot
-from modules.knowledge_base_components.document.document_index_service import (
-    build_document_index_chunks,
-    delete_document_indexes,
-    upsert_document_indexes,
-)
-from modules.knowledge_base_components.document.document_summary_service import (
-    ensure_document_summary,
-)
+from modules.knowledge_base_components.document.document_asset_service import delete_document_assets
+from modules.knowledge_base_components.document.document_index_service import delete_document_indexes
 from modules.knowledge_base_components.repositories.knowledge_document_repository import (
     MARKDOWN_DOC_TYPE,
     KnowledgeDocumentRepository,
@@ -31,197 +19,9 @@ INDEXABLE_DOC_TYPES = (
     "incomplete",
     MARKDOWN_DOC_TYPE,
 )
-from modules.knowledge_base_components.document.document_asset_service import (
-    delete_document_assets,
-)
-
-def add_document_impl(
-    module,
-    filename: str,
-    content: str,
-    doc_type: str,
-    project_id: int,
-    db: Session,
-    force: bool = False,
-    user_id: Optional[int] = None,
-):
-    """Add a document and sync DB + vector indexes."""
-    repo = KnowledgeDocumentRepository(db)
-    content_hash = module.calculate_hash(content)
-
-    cover_doc = repo.find_latest_by_identity(
-        project_id=project_id,
-        user_id=user_id,
-        doc_type=doc_type,
-        filename=filename,
-    )
-    if cover_doc:
-        return update_document_impl(module, cover_doc.id, filename, content, doc_type, db)
-
-    existing = repo.find_duplicate_by_hash(project_id=project_id, content_hash=content_hash)
-
-    if existing:
-        if not force:
-            return {
-                "status": "duplicate",
-                "existing_filename": existing.filename,
-                "existing_doc_id": existing.id,
-            }
-        return existing
-
-    min_order = repo.get_min_display_order(project_id=project_id)
-    new_order = (min_order if min_order is not None else 0.0) - 1.0
-
-    doc = KnowledgeDocument(
-        filename=filename,
-        content=content,
-        doc_type=doc_type,
-        content_hash=content_hash,
-        project_id=project_id,
-        project_specific_id=0,
-        user_id=user_id,
-        display_order=new_order,
-    )
-    repo.add(doc)
-    db.flush()
-    module.reindex_project_specific_ids(doc_type, project_id, db)
-    repo.refresh(doc)
-
-    summary = ""
-    try:
-        summary = ensure_document_summary(doc=doc, db=db, user_id=user_id)
-    except Exception:
-        pass
-
-    if doc_type in INDEXABLE_DOC_TYPES:
-        raw_chunks, module_hint, biz_key = build_document_index_chunks(
-            content=content,
-            doc_type=doc_type,
-        )
-        summary_chunks = []
-        if summary and summary != content:
-            summary_chunks, _, _ = build_document_index_chunks(
-                content=summary,
-                doc_type=doc_type,
-                default_module=module_hint,
-                default_biz_key=biz_key,
-            )
-        upsert_document_indexes(
-            doc_id=doc.id,
-            content=content,
-            metadata={
-                "project_id": project_id,
-                "doc_type": doc_type,
-                "filename": filename,
-                "doc_id": doc.id,
-                "user_id": user_id,
-                "is_summary": False,
-            },
-            summary_text=summary,
-            summary_metadata={
-                "project_id": project_id,
-                "doc_type": doc_type,
-                "filename": f"{filename} (Summary)",
-                "doc_id": doc.id,
-                "user_id": user_id,
-                "is_summary": True,
-            },
-            chunks=raw_chunks,
-            summary_chunks=summary_chunks,
-            client=chroma_client,
-        )
-
-    return doc
 
 
-def update_document_impl(
-    module,
-    doc_id: int,
-    filename: str,
-    content: str,
-    doc_type: str,
-    db: Session,
-):
-    """Update a document and rebuild affected indexes."""
-    repo = KnowledgeDocumentRepository(db)
-    doc = repo.get_by_id(doc_id)
-    if not doc:
-        return None
-
-    original_doc_type = doc.doc_type
-    project_id = doc.project_id
-
-    content_changed = False
-    if content != doc.content:
-        content_hash = module.calculate_hash(content)
-        doc.content = content
-        doc.content_hash = content_hash
-        content_changed = True
-        doc.summary = None
-
-    if filename:
-        doc.filename = filename
-    if doc_type:
-        doc.doc_type = doc_type
-
-    repo.commit()
-
-    if original_doc_type != doc_type:
-        module.reindex_project_specific_ids(original_doc_type, project_id, db)
-        module.reindex_project_specific_ids(doc_type, project_id, db)
-    else:
-        module.reindex_project_specific_ids(doc_type, project_id, db)
-
-    repo.refresh(doc)
-
-    try:
-        ensure_document_summary(doc=doc, db=db, user_id=getattr(doc, "user_id", None))
-    except Exception:
-        pass
-
-    if content_changed and doc.doc_type in INDEXABLE_DOC_TYPES:
-        summary_text = str(doc.summary or "").strip()
-        raw_chunks, module_hint, biz_key = build_document_index_chunks(
-            content=content,
-            doc_type=str(doc.doc_type or ""),
-        )
-        summary_chunks = []
-        if summary_text and summary_text != content:
-            summary_chunks, _, _ = build_document_index_chunks(
-                content=summary_text,
-                doc_type=str(doc.doc_type or ""),
-                default_module=module_hint,
-                default_biz_key=biz_key,
-            )
-        upsert_document_indexes(
-            doc_id=doc.id,
-            content=content,
-            metadata={
-                "project_id": project_id,
-                "doc_type": doc.doc_type,
-                "filename": filename or doc.filename,
-                "doc_id": doc.id,
-                "user_id": getattr(doc, "user_id", None),
-                "is_summary": False,
-            },
-            summary_text=summary_text,
-            summary_metadata={
-                "project_id": project_id,
-                "doc_type": doc.doc_type,
-                "filename": f"{(filename or doc.filename)} (Summary)",
-                "doc_id": doc.id,
-                "user_id": getattr(doc, "user_id", None),
-                "is_summary": True,
-            },
-            chunks=raw_chunks,
-            summary_chunks=summary_chunks,
-            client=chroma_client,
-        )
-
-    return doc
-
-
-def delete_document_impl(module, doc_id: int, db: Session, *, project_id: int, user_id: int) -> list[int] | None:
+def delete_document_impl(doc_id: int, db: Session, *, project_id: int, user_id: int) -> list[int] | None:
     """在同一个事务中删除文档及关联运行。"""
     repo = KnowledgeDocumentRepository(db)
     repo.lock_project_upload(project_id=project_id)
@@ -239,10 +39,8 @@ def delete_document_impl(module, doc_id: int, db: Session, *, project_id: int, u
         linked_doc.source_doc_id = None
 
     repo.delete(doc)
-    db.flush()
+    repo.commit()
     delete_document_assets(doc_id)
-
-    module.reindex_project_specific_ids(doc_type, project_id, db)
     delete_document_indexes(doc_id, client=chroma_client)
     return run_ids
 
